@@ -1,0 +1,514 @@
+# -*- coding: utf-8 -*-
+"""股票扩展的几个窗口：报告、财报、盘面（指数 / 量能 / 国家队 ETF / 板块）、板块个股、资讯。
+「自选」窗口在 _lookup.py。窗口都是同一个只开一个（card.single_panel），× 和 Esc 关。"""
+
+import os
+import time
+import webbrowser
+from datetime import datetime
+
+import tkinter as tk
+
+from deskpet.card import link, panel_alive, single_panel
+from deskpet.theme import BG, DETAIL_FG, FONT, MSG_FG, TITLE_FG
+from deskpet.util import data_path
+
+import _dsa as dsa
+import _fin as fin
+import _lookup as lookup
+import _market as market
+from _common import (BIG, DOWN_FG, EDIT_BG, LINK_FG, LOOK_W, MINE_FG, MONO, NAME, ROW_H, SHORT, UP_FG,
+                     fmt_amount, fmt_inflow, fmt_pct)
+
+MEM_ROWS = 20                      # 板块个股窗口显示几只（涨幅前 20）
+_w = {}                            # 各窗口里要重画的部件：{窗口 key: {...}}
+
+
+def _every_second(top, fn):
+    """窗口开着时每秒调一次 fn()（fn 自己判断数据变了没有）。"""
+    def tick():
+        if top.winfo_exists():
+            fn()
+            top.after(1000, tick)
+    top.after(1000, tick)
+
+
+def _text_box(body, cursor="xterm"):
+    """深色底的只读大文本框 + 滚动条（报告、资讯用）。"""
+    box = tk.Frame(body, bg=BG)
+    box.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+    txt = tk.Text(box, width=64, height=26, bg=EDIT_BG, fg=MSG_FG, font=(FONT, 9), relief="flat",
+                  bd=0, wrap="char", padx=8, pady=6, cursor=cursor)
+    sb = tk.Scrollbar(box, command=txt.yview)
+    txt.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    txt.pack(side="left", fill="both", expand=True)
+    return txt
+
+
+def _clear(frame):
+    for x in frame.winfo_children():
+        x.destroy()
+
+
+# ---------------------------------------------------------------------- 看报告
+REPORT = "stock-report"
+
+
+def open_report(pet, name=None):
+    """报告窗口：name 给了看这份，不给看最新的。新报告来了窗口跟着多出「下一份」。"""
+    pet.clear_posts(NAME)
+    files = dsa.report_files()
+    if not files:
+        pet.say("还没有股票报告～右键「股票」→「自选」，点「分析」跑一次", 4, fun=True)
+        return
+
+    def build(top, body, head):
+        link(head, "文件夹", lambda: os.startfile(data_path(dsa.REPORT_DIR)))
+        nav = tk.Frame(body, bg=BG)
+        nav.pack(fill="x", padx=10)
+        txt = _text_box(body)
+        txt.tag_configure("h", foreground=TITLE_FG, font=(FONT, 11, "bold"), spacing1=6)
+        txt.tag_configure("buy", foreground=UP_FG)
+        txt.tag_configure("sell", foreground=DOWN_FG)
+        txt.tag_configure("dim", foreground=DETAIL_FG)
+        _w[REPORT] = {"txt": txt, "nav": nav, "files": None}
+        _every_second(top, lambda: _w[REPORT]["files"] != dsa.report_files() and _render_report())
+
+    single_panel(pet, REPORT, "股票报告", build)
+    _w[REPORT]["name"] = name if name in files else files[0]
+    _render_report()
+
+
+def _render_report():
+    if not panel_alive(REPORT):
+        return
+    w = _w[REPORT]
+    files = w["files"] = dsa.report_files()
+    name = w["name"] if w["name"] in files else (files[0] if files else None)
+    _clear(w["nav"])
+    if name:
+        i = files.index(name)
+        tk.Label(w["nav"], text=name[:-3].replace("_", " "), bg=BG, fg=DETAIL_FG, font=(FONT, 9)).pack(side="left")
+        for label, j in (("下一份", i - 1), ("上一份", i + 1)):
+            if 0 <= j < len(files):
+                b = link(w["nav"], label, lambda j=j: _go(files[j]))
+                b.pack_configure(side="right")
+    txt = w["txt"]
+    txt.configure(state="normal")
+    txt.delete("1.0", "end")
+    try:
+        with open(dsa.report_path(name), encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, TypeError):
+        text = "（读不到报告）"
+    for line in text.splitlines():
+        line = line.replace("**", "")                 # Markdown 加粗，窗口里显示不了
+        s = line.strip()
+        tag = ()
+        if s.startswith("#") or s.startswith("🎯"):
+            tag, line = ("h",), s.lstrip("# ")
+        elif "买入" in s and "卖出" not in s:
+            tag = ("buy",)
+        elif "卖出" in s and "买入" not in s:
+            tag = ("sell",)
+        elif s.startswith(">") or s.startswith("---"):
+            tag = ("dim",)
+        txt.insert("end", line + "\n", tag)
+    txt.insert("end", "\n（报告由大模型生成，仅供参考，不构成投资建议）\n", ("dim",))
+    txt.configure(state="disabled")
+    txt.see("1.0")
+
+
+def _go(name):
+    if panel_alive(REPORT):
+        _w[REPORT]["name"] = name
+        _render_report()
+
+
+# ---------------------------------------------------------------------- 财报
+FIN = "stock-fin"
+
+
+def open_financials(pet):
+    """财报窗口：最近一次查到的预告 / 财报，亮点标出来，可以点「分析」。"""
+    def build(top, body, head):
+        link(head, "刷新", lambda: fin.check(pet, time.time(), force=True))
+        box = tk.Frame(body, bg=BG, width=LOOK_W + 80)
+        box.pack(padx=10, pady=(0, 10))
+        _w[FIN] = {"box": box, "shown": None}
+        _every_second(top, lambda: _w[FIN]["shown"] != fin.st["ver"] and _render_fin(pet))
+
+    if single_panel(pet, FIN, "财报", build) is not None and not fin.st["items"]:
+        fin.check(pet, time.time(), force=True)
+    _render_fin(pet)
+
+
+def _render_fin(pet):
+    if not panel_alive(FIN):
+        return
+    st, box = fin.st, _w[FIN]["box"]
+    _w[FIN]["shown"] = st["ver"]
+    _clear(box)
+    items = st["items"]
+    good = sum(1 for it in items if it["level"] == "good")
+    rng = st["range"]
+    head = "%s · 共 %d 只，亮点 %d" % ("公告日期 %s ~ %s" % (rng[0][5:], rng[1][5:]) if rng else "还没查过",
+                                     len(items), good)
+    if st["todo"]:
+        head += " · 排队分析：" + "、".join(x["name"] or x["code"] for x in st["todo"])
+    tk.Label(box, text=head, bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
+    if st["note"]:
+        tk.Label(box, text="（%s）" % st["note"], bg=BG, fg=UP_FG, font=(FONT, 8)).pack(anchor="w")
+    if not items:
+        tk.Label(box, text="拉取中…" if st["busy"] else "这几天没有新的财报 / 预告"
+                 if datetime.now().month in fin.months(pet.ext_cfg(NAME))
+                 else "现在不是财报季，每天早上不自动查；要看可以点「刷新」", bg=BG,
+                 fg=DETAIL_FG, font=(FONT, 9)).pack(anchor="w", pady=6)
+        return
+    for it in items[:14]:
+        row = tk.Frame(box, bg=BG)
+        row.pack(fill="x", pady=1)
+        mark = {"good": "★", "bad": "!"}.get(it["level"], "·")
+        color = UP_FG if it["level"] == "good" else DOWN_FG if it["level"] == "bad" else DETAIL_FG
+        tk.Label(row, text=mark, bg=BG, fg=color, font=(FONT, 10), width=2).pack(side="left")
+        tk.Label(row, text=(it["name"] or "")[:6], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8,
+                 anchor="w").pack(side="left")
+        tk.Label(row, text=it["code"] or "", bg=BG, fg=DETAIL_FG, font=(MONO, 9), width=8,
+                 anchor="w").pack(side="left")
+        tk.Label(row, text=it["line"], bg=BG, fg=MSG_FG, font=(FONT, 8), anchor="w", justify="left",
+                 wraplength=LOOK_W - 120).pack(side="left", fill="x", expand=True)
+        if it["level"] == "good":
+            b = tk.Label(row, text="分析", bg=BG, fg=LINK_FG, font=(FONT, 8), cursor="hand2")
+            b.pack(side="right")
+            b.bind("<Button-1>", lambda e, it=it: fin.analyze(pet, it, "好，分析一下 %s～"))
+    if len(items) > 14:
+        tk.Label(box, text="…还有 %d 只普通的没列出来" % (len(items) - 14), bg=BG, fg=DETAIL_FG,
+                 font=(FONT, 8)).pack(anchor="w")
+
+
+# ---------------------------------------------------------------------- 盘面
+BOARD = "stock-board"
+BOARD_L, BOARD_R, BOARD_GAP = 350, 400, 16      # 左右两栏的宽度和中间的空隙：内容分两栏，窗口矮一半
+
+
+def open_board(pet, w):
+    """盘面窗口：左边是指数、量能、行业涨跌榜，右边是国家队 ETF 和最近的异动。
+    内容分两栏，免得窗口太长。数据来自盯盘（w）的最近一次快照。"""
+    def build(top, body, head):
+        link(head, "刷新", lambda: w.refresh())
+        box = tk.Frame(body, bg=BG, width=BOARD_L + BOARD_R + BOARD_GAP)
+        box.pack(padx=10, pady=(0, 10))
+        _w[BOARD] = {"box": box, "shown": None}
+        # 开着的时候跟着盯盘的数据刷新（数据变了才重画）
+        _every_second(top, lambda: _w[BOARD]["shown"] != (w.updated, w.busy, w.error) and _render_board(pet, w))
+
+    if single_panel(pet, BOARD, "盘面", build) is not None and not w.idx:
+        w.refresh()                                  # 休市时也拉一次，看收盘的样子
+    _render_board(pet, w)
+
+
+def _render_board(pet, w):
+    if not panel_alive(BOARD):
+        return
+    _w[BOARD]["shown"] = (w.updated, w.busy, w.error)
+    box = _w[BOARD]["box"]
+    _clear(box)
+    state = w.status()
+    if w.updated:
+        state += " · %s 更新 · 指数：%s · 板块：%s" % (w.updated, w.idx_source, w.source)
+    if w.busy:
+        state += " · 拉取中…"
+    if w.error:
+        state += " · 出错：%s" % w.error
+    tk.Label(box, text=state, bg=BG, fg=DETAIL_FG, font=(FONT, 8), wraplength=BOARD_L + BOARD_R + BOARD_GAP,
+             justify="left").pack(anchor="w")
+    if not w.idx:
+        tk.Label(box, text="还没有数据：开盘后会自动盯，也可以点「刷新」", bg=BG, fg=DETAIL_FG,
+                 font=(FONT, 9), wraplength=BOARD_L + BOARD_R).pack(anchor="w", pady=6)
+        return
+    cols = tk.Frame(box, bg=BG)
+    cols.pack(fill="x", pady=(2, 0))
+    left = tk.Frame(cols, bg=BG, width=BOARD_L)
+    left.pack(side="left", anchor="n")
+    right = tk.Frame(cols, bg=BG, width=BOARD_R)
+    right.pack(side="left", anchor="n", padx=(BOARD_GAP, 0))
+
+    for i in w.idx:                                  # 左栏：指数（涨跌家数不按指数看，下面有全市场统计）
+        row = tk.Frame(left, bg=BG)
+        row.pack(fill="x")
+        pct = i.get("pct")
+        color = UP_FG if (pct or 0) >= 0 else DOWN_FG
+        tk.Label(row, text=i.get("name", ""), bg=BG, fg=MSG_FG, font=(FONT, 9), width=8, anchor="w").pack(side="left")
+        price = i.get("price")
+        tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
+                 font=(FONT, 10), width=9, anchor="w").pack(side="left")
+        tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 10), width=8, anchor="w").pack(side="left")
+    _render_volume(left, w.volume)
+    if w.boards:                                     # 左栏：领涨 / 领跌（太小的细分行业不列）
+        min_amt = float(w.cfg.get("watch_sector_min_amount", 5e9))
+        _section(left, "领涨板块")
+        for b in _big_boards(market.dedupe_boards(w.boards), min_amt)[:6]:
+            _board_row(pet, left, b, UP_FG)
+        _section(left, "领跌板块")
+        for b in _big_boards(market.dedupe_boards(w.low_boards or w.boards[-4:]), min_amt)[:4]:
+            _board_row(pet, left, b, DOWN_FG)
+
+    _render_market(right, w.market)                  # 右栏：全市场统计、严重异动预警、异动
+    _render_extremes(right, w.extremes)
+    if w.alerts:
+        _section(right, "最近的异动")
+        for t, text in list(w.alerts)[:6]:
+            tk.Label(right, text="%s  %s" % (t, text.replace("\n", " ")), bg=BG, fg=DETAIL_FG, font=(FONT, 8),
+                     wraplength=BOARD_R - 10, justify="left", anchor="w").pack(anchor="w")
+
+
+def _render_extremes(parent, rows):
+    """全市场里接近交易所「严重异常波动」标准的：10 日偏离 +100% / -50%，30 日 +200% / -70%。"""
+    _section(parent, "全市场严重异动预警（10/30 日偏离）")
+    if not rows:
+        tk.Label(parent, text="全市场没有接近严重异常波动标准的", bg=BG, fg=DETAIL_FG,
+                 font=(FONT, 8)).pack(anchor="w")
+        return
+    for e in rows[:5]:
+        r = e["rules"][0]
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x")
+        tk.Label(row, text=(e.get("name") or "")[:6], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8,
+                 anchor="w").pack(side="left")
+        tk.Label(row, text="%s %+.1f%%" % (r["label"], r["dev"]), bg=BG,
+                 fg=UP_FG if r["kind"] == "up" else DOWN_FG,
+                 font=(FONT, 9, "bold"), width=12, anchor="w").pack(side="left")
+        if r["need"] > 0:
+            text = "再%s %.1f%%" % ("涨" if r["kind"] == "up" else "跌", r["need"])
+            fg = DETAIL_FG
+        else:
+            text, fg = "已触发", TITLE_FG
+        tk.Label(row, text=text, bg=BG, fg=fg, font=(FONT, 8)).pack(side="left")
+    tk.Label(parent, text="交易所口径：10 日累计偏离 +100% / -50%、30 日 +200% / -70% 为严重异常波动",
+             bg=BG, fg=DETAIL_FG, font=(FONT, 7), wraplength=BOARD_R - 10,
+             justify="left").pack(anchor="w")
+
+
+def _big_boards(boards, min_amt):
+    """成交额太小的细分行业不列（数据源没给成交额时不过滤）。"""
+    return [b for b in boards
+            if not isinstance(b.get("amount"), (int, float)) or b["amount"] >= min_amt]
+
+
+def _render_market(parent, m):
+    """全市场涨跌：家数、涨跌区间柱状图、涨停跌停数。柱状图不含涨跌停的票。"""
+    if not m:
+        _section(parent, "全市涨跌")
+        tk.Label(parent, text="行情源暂时连不上，拉到数据后自动显示", bg=BG, fg=DETAIL_FG,
+                 font=(FONT, 8)).pack(anchor="w")
+        return
+    _section(parent, "全市涨跌（%s）" % time.strftime("%H:%M", time.localtime(m.get("at") or time.time())))
+    tk.Label(parent, text="上涨 %d · 下跌 %d · 平 %d · 涨停 %d · 跌停 %d" % (
+        m.get("up", 0), m.get("down", 0), m.get("flat", 0), m.get("limit_up", 0), m.get("limit_down", 0)),
+        bg=BG, fg=MSG_FG, font=(FONT, 9)).pack(anchor="w")
+    bars = m.get("buckets") or []
+    if not bars:
+        return
+    c = tk.Canvas(parent, width=BOARD_R - 10, height=96, bg=BG, highlightthickness=0)
+    c.pack(anchor="w", pady=(4, 0))
+    base, top, gap = 78, 54, 6
+    bw = (BOARD_R - 14 - gap * (len(bars) - 1)) / len(bars)
+    mx = max(b["count"] for b in bars) or 1
+    for i, b in enumerate(bars):
+        x = i * (bw + gap)
+        h = top * b["count"] / mx
+        color = DOWN_FG if b["kind"] == "down" else DETAIL_FG if b["kind"] == "flat" else UP_FG
+        if h >= 1:
+            c.create_rectangle(x, base - h, x + bw, base, fill=color, outline="")
+        c.create_text(x + bw / 2, base - h - 6, text=str(b["count"]), fill=MSG_FG, font=(FONT, 7))
+        c.create_text(x + bw / 2, base + 10, text=b["label"], fill=DETAIL_FG, font=(FONT, 7))
+    tk.Label(parent, text="柱状图按涨跌幅分组，不含涨停 / 跌停", bg=BG, fg=DETAIL_FG,
+             font=(FONT, 7)).pack(anchor="w")
+
+
+def _section(box, title):
+    tk.Label(box, text=title, bg=BG, fg=TITLE_FG, font=(FONT, 9, "bold")).pack(anchor="w", pady=(8, 0))
+
+
+def _render_volume(box, v):
+    """量能：两市成交额（上证 + 深证）现在多少、推算全天多少、和昨天比。"""
+    if not v:
+        return
+    _section(box, "量能（沪深两市成交额）")
+    row = tk.Frame(box, bg=BG)
+    row.pack(fill="x")
+    tk.Label(row, text="现在 %s" % fmt_amount(v["now"], BIG), bg=BG, fg=MSG_FG, font=(FONT, 10)).pack(side="left")
+    if v.get("pred"):
+        tk.Label(row, text="   预计全天 %s" % fmt_amount(v["pred"], BIG), bg=BG, fg=MSG_FG,
+                 font=(FONT, 10, "bold")).pack(side="left")
+    else:
+        tk.Label(row, text="   开盘 15 分钟后再推算全天", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(side="left")
+    bits = []
+    if v.get("yday"):
+        bits.append("昨天全天 %s" % fmt_amount(v["yday"], BIG))
+    if v.get("pred") and v.get("yday"):
+        d = (v["pred"] / v["yday"] - 1) * 100
+        bits.append("预计%s %.0f%%" % ("放量" if d >= 0 else "缩量", abs(d)))
+    if isinstance(v.get("vs"), (int, float)):
+        bits.append("较昨天同一时刻 %+.0f%%" % v["vs"])
+    if bits:
+        d = v.get("vs") or 0
+        tk.Label(box, text=" · ".join(bits), bg=BG, fg=UP_FG if d >= 10 else DOWN_FG if d <= -10 else DETAIL_FG,
+                 font=(FONT, 8), wraplength=BOARD_L, justify="left").pack(anchor="w")
+
+
+def _board_row(pet, box, b, color):
+    """一行板块；整行可以点，点开看这个板块的个股。"""
+    row = tk.Frame(box, bg=BG, cursor="hand2")
+    row.pack(fill="x")
+    cells = [tk.Label(row, text=b.get("name", "")[:8], bg=BG, fg=MSG_FG, font=(FONT, 9, "underline"),
+                      width=10, anchor="w"),
+             tk.Label(row, text=fmt_pct(b.get("pct")), bg=BG, fg=color, font=(FONT, 9), width=8, anchor="w"),
+             tk.Label(row, text=fmt_inflow(b.get("inflow"), "主力"), bg=BG, fg=DETAIL_FG, font=(FONT, 8))]
+    row.bind("<Button-1>", lambda e: open_members(pet, b))
+    for x in cells:
+        x.pack(side="left")
+        x.bind("<Button-1>", lambda e: open_members(pet, b))
+
+
+# ---------------------------------------------------------------------- 板块个股
+MEMBERS = "stock-members"
+
+
+def open_members(pet, board):
+    """点盘面里的板块：开一个窗口列这个板块的个股（后台拉，拉完回主线程画）。已经开着就换成这个板块。"""
+    def build(top, body, head):
+        link(head, "刷新", lambda: open_members(pet, _w[MEMBERS]["board"]))
+        title = tk.Label(body, bg=BG, fg=TITLE_FG, font=(FONT, 10, "bold"), anchor="w")
+        title.pack(fill="x", padx=10)
+        box = tk.Frame(body, bg=BG, width=LOOK_W, height=(MEM_ROWS + 2) * ROW_H)   # 定死大小，换板块不跳
+        box.grid_propagate(False)
+        box.pack(padx=10, pady=(2, 10))
+        _w[MEMBERS] = {"title": title, "box": box}
+
+    single_panel(pet, MEMBERS, "板块个股", build)
+    win = _w[MEMBERS]
+    token = time.time()
+    win.update(board=board, rows=None, src="", err="", token=token)
+    _render_members(pet)
+    proxy = pet.ext_cfg(NAME).get("proxy") or ""
+
+    def done(res, exc):
+        if not panel_alive(MEMBERS) or _w[MEMBERS].get("token") != token:   # 已经点了别的板块 / 关了，这份作废
+            return
+        rows, src = res if exc is None else (None, "")
+        win.update(rows=rows, src=src, err=str(exc)[:120] if exc else "")
+        _render_members(pet)
+
+    pet.run_bg(lambda: market.fetch_members(proxy, board), done)
+
+
+def _render_members(pet):
+    if not panel_alive(MEMBERS):
+        return
+    win = _w[MEMBERS]
+    b = win["board"]
+    pct = b.get("pct")
+    win["title"].configure(text="%s  %s%s" % (
+        b.get("name", ""), fmt_pct(pct, none=""), "  · 数据：%s" % win["src"] if win["src"] else ""))
+    box = win["box"]
+    _clear(box)
+    if win["err"] or not win["rows"]:
+        msg = "出错了：%s" % win["err"] if win["err"] else "拉取中…" if win["rows"] is None else "这个板块没有个股数据"
+        tk.Label(box, text=msg, bg=BG, fg=UP_FG if win["err"] else DETAIL_FG, font=(FONT, 9),
+                 wraplength=LOOK_W - 20, justify="left").grid(row=0, column=0, columnspan=7, sticky="w")
+        return
+    for j, h in enumerate(("名称", "代码", "涨跌", "现价", "成交额", "换手", "")):
+        tk.Label(box, text=h, bg=BG, fg=DETAIL_FG, font=(FONT, 8)).grid(row=0, column=j, sticky="w", padx=(0, 12))
+    have = {m.lower() for m in dsa.watchlist(pet.ext_cfg(NAME))}
+    for i, r in enumerate(win["rows"][:MEM_ROWS], 1):
+        p = r.get("pct")
+        color = UP_FG if (p or 0) > 0 else DOWN_FG if (p or 0) < 0 else MSG_FG
+        cells = [((r.get("name") or "")[:6], MSG_FG, FONT), (r.get("code") or "", DETAIL_FG, MONO),
+                 (fmt_pct(p), color, FONT),
+                 ("%.2f" % r["price"] if isinstance(r.get("price"), (int, float)) else "-", MSG_FG, FONT),
+                 (fmt_amount(r.get("amount"), SHORT), DETAIL_FG, FONT),
+                 ("%.1f%%" % r["turnover"] if isinstance(r.get("turnover"), (int, float)) else "-", DETAIL_FG, FONT)]
+        for j, (t, fg, font) in enumerate(cells):
+            tk.Label(box, text=t, bg=BG, fg=fg, font=(font, 9), anchor="w").grid(row=i, column=j, sticky="w",
+                                                                               padx=(0, 12))
+        code = r.get("code") or ""
+        if code.lower() in have:
+            tk.Label(box, text="已自选", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).grid(row=i, column=6, sticky="w")
+        elif code:
+            a = tk.Label(box, text="+ 自选", bg=BG, fg=LINK_FG, font=(FONT, 8), cursor="hand2")
+            a.grid(row=i, column=6, sticky="w")
+            a.bind("<Button-1>", lambda e, code=code: (lookup.toggle(pet, code, True), _render_members(pet)))
+
+
+# ---------------------------------------------------------------------- 资讯
+NEWS = "stock-news"
+
+
+def open_news(pet, f):
+    """资讯窗口：最近的 7×24 快讯（f 是 NewsFeed）。重要的标红，提到自选股的标 ★，点一条打开原文。"""
+    def build(top, body, head):
+        link(head, "刷新", lambda: f.refresh())
+        link(head, "只看相关", lambda: (win.update(only=not win["only"]), _render_news(f)))
+        state = tk.Label(body, text="", bg=BG, fg=DETAIL_FG, font=(FONT, 8), anchor="w")
+        state.pack(fill="x", padx=10)
+        txt = _text_box(body, cursor="arrow")
+        txt.tag_configure("t", foreground=DETAIL_FG, font=(MONO, 8))
+        txt.tag_configure("title", foreground=TITLE_FG, font=(FONT, 9, "bold"))
+        txt.tag_configure("hot", foreground=UP_FG, font=(FONT, 9, "bold"))
+        txt.tag_configure("mine", foreground=MINE_FG)
+        txt.tag_configure("body", foreground=MSG_FG, spacing3=8)
+        win = _w[NEWS] = {"txt": txt, "state": state, "only": False, "shown": None}
+        f.window_open = True
+
+        def tick():                                  # 开着的时候跟着新数据刷新
+            if win["shown"] != (f.updated, f.busy, f.error, win["only"]):
+                _render_news(f)
+
+        _every_second(top, tick)
+
+    def closed():
+        f.window_open = False
+
+    if single_panel(pet, NEWS, "资讯", build, on_close=closed) is not None and not f.items:
+        f.refresh()
+    _render_news(f)
+
+
+def _render_news(f):
+    if not panel_alive(NEWS):
+        return
+    win = _w[NEWS]
+    win["shown"] = (f.updated, f.busy, f.error, win["only"])
+    state = "%s 更新 · 来源：%s" % (f.updated, f.source) if f.updated else "还没拉过"
+    if win["only"]:
+        state += " · 只看重要 / 自选相关"
+    if f.busy:
+        state += " · 拉取中…"
+    if f.error:
+        state += " · 出错：%s" % f.error
+    win["state"].configure(text=state)
+    txt = win["txt"]
+    y = txt.yview()[0]
+    txt.configure(state="normal")
+    txt.delete("1.0", "end")
+    items = [it for it in f.items if not win["only"] or it["important"] or it.get("mine")]
+    if not items:
+        txt.insert("end", "拉取中…" if f.busy else "没有快讯" if f.updated else "点「刷新」拉一次", "t")
+    for n, it in enumerate(items):
+        link_tag = "u%d" % n
+        txt.insert("end", (it["time"][5:16] or "") + "  ", "t")
+        if it.get("mine"):
+            txt.insert("end", "★ %s  " % "、".join(it["mine"]), ("mine", link_tag))
+        txt.insert("end", (it["title"] or it["text"][:40]) + "\n", ("hot" if it["important"] else "title", link_tag))
+        if it["text"] and it["text"] != it["title"]:
+            txt.insert("end", it["text"][:200] + "\n", ("body", link_tag))
+        else:
+            txt.insert("end", "\n", "body")
+        if it.get("url"):
+            txt.tag_bind(link_tag, "<Button-1>", lambda e, u=it["url"]: webbrowser.open(u))
+            txt.tag_bind(link_tag, "<Enter>", lambda e: txt.configure(cursor="hand2"))
+            txt.tag_bind(link_tag, "<Leave>", lambda e: txt.configure(cursor="arrow"))
+    txt.configure(state="disabled")
+    txt.yview_moveto(y)

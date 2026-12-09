@@ -1,0 +1,1056 @@
+# -*- coding: utf-8 -*-
+"""行情数据：大盘指数、行业板块和成分股、分时（今天 / 前几天）、两市量能、国家队 ETF、收盘价。
+
+都走 stock.proxy；按 同花顺 -> 东财 -> 新浪 的顺序，前一家连不上才换下一家：
+    指数      东财 push2 ulist（带涨跌家数）-> 同花顺 realhead -> 腾讯 qt.gtimg.cn -> 新浪 hq.sinajs.cn
+    分时      今天：东财 push2his trends2 -> 同花顺 v6/time（每分钟成交额）-> 腾讯 5 日分时 -> 新浪 5 分钟 K 线
+              前几天：同花顺没有多日分时，东财 trends2 -> 腾讯 5 日分时 -> 新浪 5 分钟 K 线；一天只拉一次
+    量能      两市（上证 + 深证成指）前几天的分时，用来推算全天成交额、和昨天同一时刻比
+    ETF       各自的分时，和前几天同一时刻 / 同一时段比
+    行业板块  东财 push2 clist fs=m:90+t:2（带主力净流入，概念板块是 t:3）；连不上换新浪行业
+              （同花顺的板块要抓网页、有反爬 cookie，不用）
+    收盘价    东财 ulist -> 同花顺 realhead -> 腾讯 qt.gtimg.cn -> 新浪 hq.sinajs.cn
+    全市统计  东财 clist 全 A 股（每页 100，并发翻页）-> 新浪 hs_a 全列表；两家都没有现成的「涨跌分布」接口
+东财断了以后 10 分钟内都用新浪，不来回切：两边的板块分类不一样，来回切会让 5 分钟对比乱掉。
+同花顺断了以后 THS_PAUSE 秒内直接用后面的。
+
+这里的函数都会联网、会慢，只在后台线程里调。
+"""
+
+import json
+import re
+import time
+import urllib.parse
+
+from deskpet import net
+from deskpet.util import data_path, load_json
+
+from _common import Pause, pmap
+
+INDEXES = ["1.000001", "0.399001", "0.399006", "1.000688", "1.000300"]
+EM_PAUSE = 600                                    # 东财断了以后多久不再试（秒）
+THS_PAUSE = 300                                   # 同花顺断了以后多久不再试（秒）
+VOL_CODES = ("sh000001", "sz399001")              # 两市成交额 = 上证 + 深证成指（深市全部）
+THS_IDX = {"sh000001": "zs_1A0001", "sz399001": "zs_399001", "sz399006": "zs_399006",
+           "sh000688": "zs_1B0688", "sh000300": "zs_1B0300"}
+THS_REF = {"Referer": "https://stockpage.10jqka.com.cn/"}
+SINA_REF = {"Referer": "https://finance.sina.com.cn"}
+# 国家队（中央汇金，2025 年报前十大持有人）持有的宽基 ETF。config 的 watch_etfs 可改：{"sh510300": "显示名", ...}
+ETFS = {
+    "sh510300": "沪深300ETF华泰柏瑞", "sh510310": "沪深300ETF易方达", "sh510330": "沪深300ETF华夏",
+    "sz159919": "沪深300ETF嘉实",
+    "sh510050": "上证50ETF华夏", "sh510100": "上证50ETF易方达",
+    "sh510500": "中证500ETF南方", "sh512500": "中证500ETF华夏", "sz159922": "中证500ETF嘉实",
+    "sh512100": "中证1000ETF南方", "sz159845": "中证1000ETF华夏", "sh560010": "中证1000ETF广发",
+    "sz159629": "中证1000ETF富国",
+    "sz159915": "创业板ETF易方达", "sz159977": "创业板ETF天弘",
+    "sh588000": "科创50ETF华夏", "sh588080": "科创50ETF易方达",
+    "sz159901": "深证100ETF易方达", "sh515800": "中证800ETF汇添富",
+}
+
+_em = Pause("东财", EM_PAUSE)
+_ths_pause = Pause("同花顺", THS_PAUSE)
+_cache = {"sina_boards": (0.0, []), "hist": {}}  # hist: 代码 -> (哪天拉的, 前几天的分时)
+
+
+# ---------------------------------------------------------------------- 各家接口
+def _eastmoney(url, proxy):
+    """东财 push2 列表接口 -> data.diff。断了 EM_PAUSE 秒内直接跳过（抛 OSError），调用方换新浪。"""
+    d = _em.call(lambda: net.get_json(url, proxy, retry=False))
+    rows = ((d or {}).get("data") or {}).get("diff") or []
+    if not rows:
+        raise OSError("东财没返回数据")
+    return rows
+
+
+def _ths(path, proxy):
+    """同花顺 d.10jqka.com.cn 的 JSONP -> dict。断了 THS_PAUSE 秒内直接跳过（抛 OSError），调用方换东财。"""
+    def get():
+        t = net.get_bytes("https://d.10jqka.com.cn/v6/" + path, proxy, headers=THS_REF, retry=False)
+        t = t.decode("utf-8", "replace")
+        return json.loads(t[t.find("(") + 1:t.rfind(")")])
+    return _ths_pause.call(get)
+
+
+def _ths_code(code):
+    """sh510300 -> hs_510300；指数用同花顺自己的代码（上证 zs_1A0001 …）。"""
+    return THS_IDX.get(code) or "hs_" + code[2:]
+
+
+def ths_realhead(proxy, code):
+    """同花顺 realhead（sh510300 这种代码）：10 现价、199112 涨跌幅、19 成交额、time 行情时间。"""
+    return _ths("realhead/%s/last.js" % _ths_code(code), proxy)["items"]
+
+
+def sina_quotes(proxy, codes):
+    """新浪 hq.sinajs.cn，GBK -> [(sh000001, 字段列表)]，按返回的顺序。
+    字段：名称,今开,昨收,现价,最高,最低,买一,卖一,成交量,成交额,…,日期,时间。"""
+    raw = net.get_bytes("https://hq.sinajs.cn/list=" + ",".join(codes), proxy, headers=SINA_REF)
+    out = []
+    for line in raw.decode("gb18030", "replace").splitlines():
+        if '="' in line:
+            out.append((line.split("=")[0][-8:], line.split('"')[1].split(",")))
+    return out
+
+
+def _secid_code(secid):
+    """东财的 1.000001 -> sh000001。"""
+    return ("sh" if secid.startswith("1.") else "sz") + secid.split(".")[1]
+
+
+# ---------------------------------------------------------------------- 指数
+def fetch_indexes(proxy):
+    """几个主要指数 -> (列表, 来源)。东财 -> 同花顺 -> 腾讯 -> 新浪。amount 是当天累计成交额（元）。"""
+    try:
+        return _em_indexes(proxy), "东财"
+    except net.ERRORS:
+        pass
+    try:
+        return pmap(lambda s: _ths_index(proxy, _secid_code(s)), INDEXES), "同花顺"
+    except net.ERRORS:
+        pass
+    try:
+        return _qq_indexes(proxy), "腾讯"
+    except net.ERRORS:
+        return _sina_indexes(proxy), "新浪"
+
+
+def _ths_index(proxy, code):
+    d = ths_realhead(proxy, code)
+    at = time.mktime(time.strptime(d["time"][:19], "%Y-%m-%d %H:%M:%S"))
+    return {"code": code[2:], "name": d.get("name") or "", "pct": float(d["199112"]), "price": float(d["10"]),
+            "amount": float(d["19"]), "up": None, "down": None, "at": int(at)}
+
+
+def _em_indexes(proxy):
+    q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f3,f6,f12,f14,f104,f105,f124",
+                                "secids": ",".join(INDEXES)})
+    rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
+    return [{"code": r.get("f12"), "name": r.get("f14"), "pct": r.get("f3"), "price": r.get("f2"),
+             "amount": r.get("f6"), "up": r.get("f104"), "down": r.get("f105"), "at": r.get("f124")}
+            for r in rows]
+
+
+def _sina_indexes(proxy):
+    out = []
+    for code, f in sina_quotes(proxy, [_secid_code(c) for c in INDEXES]):
+        try:
+            price, prev = float(f[3]), float(f[2])
+            at = time.mktime(time.strptime(f[30] + " " + f[31], "%Y-%m-%d %H:%M:%S"))
+            amount = float(f[9])
+        except (ValueError, IndexError):
+            continue
+        pct = round((price / prev - 1) * 100, 2) if prev else None
+        out.append({"code": code[2:], "name": f[0], "pct": pct, "price": price, "amount": amount,
+                    "up": None, "down": None, "at": int(at)})
+    return out
+
+
+# ---------------------------------------------------------------------- 板块
+def fetch_boards(proxy, limit=50, desc=True, concept=False):
+    """行业（或概念）板块按涨跌幅排 -> (列表, 来源)。东财带主力净流入和成交额；新浪只有行业，两样都没有。"""
+    q = urllib.parse.urlencode({"pn": 1, "pz": limit, "po": 1 if desc else 0, "np": 1, "fltt": 2,
+                                "invt": 2, "fid": "f3", "fs": "m:90+t:%d" % (3 if concept else 2),
+                                "fields": "f3,f12,f14,f6,f62"})
+    try:
+        rows = _eastmoney("https://push2.eastmoney.com/api/qt/clist/get?" + q, proxy)
+        return [{"code": r.get("f12"), "name": r.get("f14"), "pct": r.get("f3"), "inflow": r.get("f62"),
+                 "amount": r.get("f6")}
+                for r in rows], "东财"
+    except net.ERRORS:
+        if concept:                                                # 新浪没有概念板块
+            return [], "新浪"
+        out = sorted(_sina_boards(proxy), key=lambda b: b["pct"], reverse=desc)
+        return out[:limit], "新浪"
+
+
+def _sina_boards(proxy):
+    """新浪行业板块 newSinaHy.php，GBK。字段：代码,名称,家数,均价,涨跌额,涨跌幅,成交量,成交额,领涨股…
+    涨、跌两个榜各要一次，20 秒内用缓存。"""
+    at, data = _cache["sina_boards"]
+    if time.time() - at < 20:
+        return data
+    raw = net.get_bytes("https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php", proxy, headers=SINA_REF)
+    text = raw.decode("gb18030", "replace")
+    try:
+        d = json.loads(text[text.find("{"):text.rfind("}") + 1])
+    except ValueError:
+        return []
+    out = []
+    for v in d.values():
+        f = str(v).split(",")
+        try:
+            amt = float(f[7]) if len(f) > 7 else None        # 成交额（元）
+            out.append({"code": f[0], "name": f[1], "pct": round(float(f[5]), 2), "inflow": None,
+                        "amount": amt})
+        except (ValueError, IndexError):
+            continue
+    _cache["sina_boards"] = (time.time(), out)
+    return out
+
+
+# ---------------------------------------------------------------------- 全市场
+MARKET_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"     # 沪深京全部 A 股
+MARKET_PAGE = 100                                                  # 东财 clist 每页最多 100 条
+# 涨跌区间（不含涨跌停的股票）：跌 7% 以下、-7~-5、-5~-3、-3~0、平、0~3、3~5、5~7、涨 7% 以上
+BUCKETS = (("≤-7", "down"), ("-7~-5", "down"), ("-5~-3", "down"), ("-3~0", "down"),
+           ("0", "flat"), ("0~3", "up"), ("3~5", "up"), ("5~7", "up"), (">7", "up"))
+
+
+def _limit_pct(code, name):
+    """这个股票今天的涨跌停幅度：创业板 / 科创板 20%，北交所 30%，主板 ST 5%，其余 10%。"""
+    code = str(code or "")
+    if code.startswith(("688", "300", "301")):
+        return 20.0
+    if code.startswith(("4", "8", "92")):
+        return 30.0
+    if "ST" in (name or "").upper():
+        return 5.0
+    return 10.0
+
+
+def _market_url(pn):
+    return "https://push2.eastmoney.com/api/qt/clist/get?" + urllib.parse.urlencode(
+        {"pn": pn, "pz": MARKET_PAGE, "po": 1, "np": 1, "fltt": 2, "invt": 2, "fid": "f3",
+         "fs": MARKET_FS, "fields": "f2,f3,f12,f14,f24"})
+
+
+SINA_MKT = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            "Market_Center.getHQNodeData")
+SINA_CNT = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            "Market_Center.getHQNodeStockCount?node=hs_a")
+
+
+def fetch_market_rows(proxy):
+    """全市场快照 [(六位代码, 名称, 今日涨跌幅, 60 日涨跌幅, 现价)]，东财 -> 新浪（新浪没有 60 日涨幅）。
+    180 秒内用缓存：涨跌统计和严重异动预警共用这一份，不用各拉一遍全市场。
+    """
+    hit = _cache.get("market_rows")
+    if hit and time.time() - hit[0] < 180:
+        return hit[1]
+    try:
+        rows = _em_market_rows(proxy)
+    except net.ERRORS:
+        rows = _sina_market_rows(proxy)
+    _cache["market_rows"] = (time.time(), rows)
+    return rows
+
+
+def fetch_market_stats(proxy):
+    """全市场涨跌家数、涨跌区间分布、涨停 / 跌停数。东财 -> 新浪。
+
+    涨停 / 跌停按「涨跌幅到了这只票的涨跌停幅度」判断（创业板科创板 20%、北交所 30%、主板 ST 5%）。
+    分布里不含涨跌停的票（它们单独计数）。
+    """
+    return _tally(fetch_market_rows(proxy))
+
+
+def _em_market_rows(proxy):
+    """东财：首页要拿 total，剩下并发翻页。每页最多 100 条。-> [(代码, 名称, 涨跌幅, 60 日涨跌幅, 现价)]"""
+    d = _em.call(lambda: net.get_json(_market_url(1), proxy, retry=False))
+    data = (d or {}).get("data") or {}
+    total = int(data.get("total") or 0)
+    rows = list(data.get("diff") or [])
+    if not total or not rows:
+        raise OSError("东财没返回全市场数据")
+    pages = (total + MARKET_PAGE - 1) // MARKET_PAGE
+    if pages > 1:
+        rows += [r for chunk in pmap(lambda n: _eastmoney(_market_url(n), proxy), range(2, pages + 1), workers=8)
+                 for r in chunk]
+    return [(r.get("f12"), r.get("f14"), r.get("f3"), r.get("f24"), r.get("f2")) for r in rows]
+
+
+def _sina_market_rows(proxy):
+    """新浪：hs_a 全部 A 股，每页也是 100 条，并发翻页。-> [(代码, 名称, 涨跌幅, None, None)]"""
+    total = int(net.get_bytes(SINA_CNT, proxy).decode("gb18030", "replace").strip().strip('"') or 0)
+    pages = (total + MARKET_PAGE - 1) // MARKET_PAGE
+    if not pages:
+        raise OSError("新浪没返回股票总数")
+
+    def page(n):
+        q = urllib.parse.urlencode({"page": n, "num": MARKET_PAGE, "sort": "symbol", "asc": 1, "node": "hs_a"})
+        raw = net.get_bytes(SINA_MKT + "?" + q, proxy, headers=SINA_REF).decode("gb18030", "replace")
+        return json.loads(raw)
+    rows = [r for chunk in pmap(page, range(1, pages + 1), workers=8) for r in chunk if r]
+    if not rows:
+        raise OSError("新浪没返回全市场数据")
+    return [(str(r.get("symbol") or "")[2:], r.get("name") or "", r.get("changepercent"),
+             None, None) for r in rows]
+
+
+def _tally(rows):
+    """[(代码, 名称, 涨跌幅, ...)] -> 家数、区间分布、涨跌停数。"""
+    up = down = flat = limit_up = limit_down = total = 0
+    counts = [0] * len(BUCKETS)
+    for code, name, x, *_ in rows:
+        try:
+            x = float(x)
+        except (TypeError, ValueError):
+            continue
+        total += 1
+        lim = _limit_pct(code, name)
+        if x >= lim - 0.3:
+            limit_up += 1
+            continue
+        if x <= -(lim - 0.3):
+            limit_down += 1
+            continue
+        if x > 0:
+            up += 1
+        elif x < 0:
+            down += 1
+        else:
+            flat += 1
+        i = 0 if x <= -7 else 1 if x <= -5 else 2 if x <= -3 else 3 if x < 0 else 4 if x == 0             else 5 if x <= 3 else 6 if x <= 5 else 7 if x <= 7 else 8
+        counts[i] += 1
+    return {"up": up, "down": down, "flat": flat, "limit_up": limit_up, "limit_down": limit_down,
+            "buckets": [{"label": lab, "count": n, "kind": kind} for (lab, kind), n in zip(BUCKETS, counts)],
+            "total": total, "at": time.time()}
+
+
+# ---------------------------------------------------------------------- 自选股
+def a_share(code):
+    """自选里的写法 -> 带市场的代码（sh603893 / sz000938）；港股、看不懂的返回 None。北交所用 bj 前缀。"""
+    c = str(code).strip().lower()
+    if c.startswith("hk"):
+        return None
+    if c[:2] in ("sh", "sz", "bj") and c[2:].isdigit() and len(c) == 8:
+        return c
+    if c.isdigit() and len(c) == 6:
+        if c.startswith(("5", "6", "9")):
+            return "sh" + c
+        if c.startswith(("4", "8")):
+            return "bj" + c
+        return "sz" + c
+    return None
+
+
+def _secid(code):
+    return ("1." if code.startswith("sh") else "0.") + code[2:]
+
+
+def _stock_limit(code, name):
+    """涨跌停幅度。和全市场统计用的是同一套规则。"""
+    return _limit_pct(code[2:], name)
+
+
+def fetch_stock_quotes(proxy, codes):
+    """自选股实时行情 -> {sh603893: {name, price, pct, amount, ratio}}。东财 -> 腾讯。
+    ratio 是量比（今天的每分钟成交量 / 过去几天平均），东财腾讯都有；拿不到就是 None。"""
+    want = {}
+    for c in codes:
+        a = a_share(c)
+        if a:
+            want[a[2:]] = a
+    if not want:
+        return {}
+    try:
+        q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f3,f6,f10,f12,f14,f15,f16,f124",
+                                    "secids": ",".join(_secid(c) for c in want.values())})
+        rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
+        out = {}
+        for r in rows:
+            code = want.get(str(r.get("f12")))
+            if not code:
+                continue
+            ratio = r.get("f10")
+            out[code] = {"name": r.get("f14") or code, "price": r.get("f2"), "pct": r.get("f3"),
+                         "amount": r.get("f6"), "high": r.get("f15"), "low": r.get("f16"),
+                         "ratio": ratio if isinstance(ratio, (int, float)) else None}
+        if out:
+            return out
+    except net.ERRORS:
+        pass
+    out = {}
+    try:
+        for code, d in qq_quotes(proxy, list(want.values())).items():
+            out[code] = {"name": d["name"], "price": d["price"], "pct": d["pct"], "amount": d["amount"],
+                         "high": d.get("high"), "low": d.get("low"), "ratio": d.get("ratio")}
+    except net.ERRORS:
+        pass
+    return out
+
+
+PERIOD_KLT = {"30m": 30, "day": 101, "week": 102}
+TIER_PERIOD = {"daily": "30m", "weekly": "day", "monthly": "week"}
+PERIOD_NAME = {"30m": "30 分 K", "day": "日 K", "week": "周 K"}
+
+
+def signal_period_for(code, periods=None):
+    """这只股票按自选分级用哪种 K 线算买卖点：日标的 30 分 K、周标的日 K、月标的周 K。
+    分级存在 data/stock_tiers.json（没有记录就是日标的）。"""
+    d = load_json(data_path("stock_tiers.json"), {}) or {}
+    tier = d.get(str(code).lower(), "daily")
+    mapping = dict(TIER_PERIOD, **(periods or {}))
+    return mapping.get(tier, "30m"), tier
+
+
+def _bar_key(s):
+    """各种源的日期写法 -> 统一键：日/周 YYYYMMDD，30 分钟 YYYYMMDDHHMM。"""
+    return str(s).replace("-", "").replace(" ", "").replace(":", "")
+
+
+def _daily_bars(proxy, code, n=8):
+    """日 K -> [(键, 收盘, 最高, 最低)]。等价于 _bars(..., "day")。"""
+    return _bars(proxy, code, "day", n)
+
+
+def _bars(proxy, code, period="day", n=70):
+    """K 线 -> [(键, 收盘, 最高, 最低)]，新的在后。period：30m / day / week。
+
+    30 分钟：东财 klt=30 -> 腾讯 m30 -> 新浪 scale=30；
+    日 K：东财 -> 同花顺 -> 腾讯 -> 新浪；周 K：东财 -> 腾讯 -> 新浪（同花顺这个接口没有周线）。
+    """
+    def em():
+        q = urllib.parse.urlencode({"secid": _secid(code), "klt": PERIOD_KLT[period], "fqt": 1, "lmt": n,
+                                    "end": "20500101", "fields1": "f1,f2,f3",
+                                    "fields2": "f51,f53,f54,f55"})
+        d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/kline/get?" + q,
+                                          proxy, retry=False))
+        rows = ((d or {}).get("data") or {}).get("klines") or []
+        return [(_bar_key(f[0]), float(f[1]), float(f[2]), float(f[3]))
+                for f in (r.split(",") for r in rows) if len(f) >= 4]
+
+    def ths():
+        if period != "day":
+            raise OSError("同花顺这个接口只有日线")
+        d = _ths("line/%s/01/last.js" % _ths_code(code), proxy)
+        return [(_bar_key(f[0]), float(f[4]), float(f[2]), float(f[3]))
+                for f in (p.split(",") for p in (d.get("data") or "").split(";")) if len(f) >= 5]
+
+    def qq():
+        if period == "30m":
+            d = net.get_json("https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=%s,m30,,%d" % (code, n), proxy)
+            rows = ((d.get("data") or {}).get(code) or {}).get("m30") or []
+        else:
+            kind = "week" if period == "week" else "day"
+            d = net.get_json("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,%s,,,%d,qfq"
+                             % (code, kind, n), proxy)
+            data = (d.get("data") or {}).get(code) or {}
+            rows = data.get("qfq" + kind) or data.get(kind) or []
+        return [(_bar_key(b[0]), float(b[2]), float(b[3]), float(b[4])) for b in rows if len(b) >= 5]
+
+    def sina():
+        scale = {"30m": 30, "day": 240, "week": 1200}[period]
+        q = urllib.parse.urlencode({"symbol": code, "scale": scale, "ma": "no", "datalen": n})
+        rows = net.get_json("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?" + q,
+                            proxy)
+        return [(_bar_key(r["day"]), float(r["close"]), float(r["high"]), float(r["low"]))
+                for r in rows or []]
+
+    for get in (em, ths, qq, sina):
+        try:
+            bars = get()
+        except net.ERRORS:
+            continue
+        if len(bars) >= 4:
+            return bars
+    raise OSError("%s 的 %s 拉不到" % (code, PERIOD_NAME.get(period, period)))
+
+
+# ---------------------------------------------------------------------- 买卖点信号
+def _ema_series(vals, n):
+    out, k, e = [], 2.0 / (n + 1), vals[0]
+    for i, v in enumerate(vals):
+        if i:
+            e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def _rsi(closes, n=14):
+    """RSI（Wilder 平滑）。"""
+    if len(closes) <= n:
+        return None
+    gains = sum(max(closes[i] - closes[i - 1], 0) for i in range(1, n + 1)) / n
+    losses = sum(max(closes[i - 1] - closes[i], 0) for i in range(1, n + 1)) / n
+    for i in range(n + 1, len(closes)):
+        g = max(closes[i] - closes[i - 1], 0)
+        l = max(closes[i - 1] - closes[i], 0)
+        gains = (gains * (n - 1) + g) / n
+        losses = (losses * (n - 1) + l) / n
+    if losses == 0:
+        return 100.0
+    return 100.0 - 100.0 / (1 + gains / losses)
+
+
+def _kdj(bars, n=9):
+    """KDJ(9,3,3) -> (K, D, J)，用整段日 K 递推。"""
+    k = d = 50.0
+    for i, (_, close, high, low) in enumerate(bars):
+        window = bars[max(0, i - n + 1):i + 1]
+        hi = max(b[2] for b in window)
+        lo = min(b[3] for b in window)
+        rsv = (close - lo) / (hi - lo) * 100 if hi > lo else 50.0
+        k = 2.0 / 3 * k + 1.0 / 3 * rsv
+        d = 2.0 / 3 * d + 1.0 / 3 * k
+    return k, d, 3 * k - 2 * d
+
+
+def _signals_from_bars(bars):
+    """日 K -> ([买点], [卖点])，每个元素是一句信号说明。"""
+    closes = [b[1] for b in bars]
+    buy, sell = [], []
+    if len(closes) >= 21:                                  # 均线金叉 / 死叉（MA5 / MA20）
+        ma5 = sum(closes[-5:]) / 5
+        ma5_prev = sum(closes[-6:-1]) / 5
+        ma20 = sum(closes[-20:]) / 20
+        ma20_prev = sum(closes[-21:-1]) / 20
+        if ma5_prev <= ma20_prev and ma5 > ma20:
+            buy.append("均线金叉")
+        elif ma5_prev >= ma20_prev and ma5 < ma20:
+            sell.append("均线死叉")
+        if closes[-2] <= ma20_prev and closes[-1] > ma20:  # 20 日线
+            buy.append("上穿 20 日线")
+        elif closes[-2] >= ma20_prev and closes[-1] < ma20:
+            sell.append("跌破 20 日线")
+    if len(closes) >= 35:                                  # MACD(12,26,9) 金叉 / 死叉
+        dif = [a - b for a, b in zip(_ema_series(closes, 12), _ema_series(closes, 26))]
+        dea = _ema_series(dif, 9)
+        if dif[-2] <= dea[-2] and dif[-1] > dea[-1]:
+            buy.append("MACD 金叉")
+        elif dif[-2] >= dea[-2] and dif[-1] < dea[-1]:
+            sell.append("MACD 死叉")
+    r = _rsi(closes)                                       # RSI(14) 超买超卖
+    if r is not None:
+        if r < 30:
+            buy.append("RSI 超卖 %.0f" % r)
+        elif r > 70:
+            sell.append("RSI 超买 %.0f" % r)
+    if len(bars) >= 9:                                     # KDJ J 值过高 / 过低
+        _, _, j = _kdj(bars)
+        if j < 0:
+            buy.append("KDJ J 值过低 %.0f" % j)
+        elif j > 100:
+            sell.append("KDJ J 值过高 %.0f" % j)
+    return buy, sell
+
+
+def _update_live_bar(bars, period, today, price, high, low):
+    """用实时价更新正在走的这一根 K 线（没有就补上一根），免得信号用的是上一根的收盘价。"""
+    if not price:
+        return bars
+    bar = (today, price, max(high or price, price), min(low or price, price))
+    if period == "30m":
+        slot = today + time.strftime("%H%M")
+        slot = slot[:10] + ("00" if slot[10:12] < "30" else "30")      # 当前这根 30 分钟 K 的开始时间
+        if bars and bars[-1][0][:8] == today:
+            key = bars[-1][0]
+            return bars[:-1] + [(key, price, max(bars[-1][2], price), min(bars[-1][3], price))]
+        return bars + [(slot, price, price, price)]
+    if period == "day":
+        if bars and bars[-1][0] == today:
+            return bars[:-1] + [bar]
+        return bars + [bar]
+    # 周 K：最后一根是本周的话直接更新它，否则补一根（键用今天，排序仍在最后）
+    monday = time.strftime("%Y%m%d", time.localtime(time.time() - time.localtime().tm_wday * 86400))
+    if bars and bars[-1][0] >= monday:
+        return bars[:-1] + [(bars[-1][0], price, max(bars[-1][2], price), min(bars[-1][3], price))]
+    return bars + [(today, price, price, price)]
+
+
+def fetch_signals(proxy, codes, quotes=None, periods=None, only=None):
+    """自选股的买卖点信号 -> [{code, name, period, buy, sell}]，只返回有信号的。
+
+    均线金叉/死叉（MA5/MA20）、MACD(12,26,9) 金叉/死叉、RSI(14) 超买超卖、上穿/跌破 20 日线、
+    KDJ(9,3,3) 的 J 值过高/过低。K 线周期跟着自选分级走：日标的 30 分 K、周标的日 K、月标的周 K
+    （watch_signal_periods 可以改）。only 只算指定的周期（{"30m"} / {"day"} / {"week"}）。
+    用当时的价格当最后一根 K 的收盘。
+    """
+    quotes = quotes or {}
+    today = time.strftime("%Y%m%d")
+    out = []
+    for c in codes:
+        code = a_share(c)
+        if not code or code.startswith("bj"):
+            continue
+        q = quotes.get(code) or {}
+        period, _ = signal_period_for(code, periods)
+        if only and period not in only:
+            continue
+        try:
+            bars = _bars(proxy, code, period, n=90 if period == "30m" else 70)
+        except net.ERRORS:
+            continue
+        bars = _update_live_bar(bars, period, today, q.get("price"), q.get("high"), q.get("low"))
+        buy, sell = _signals_from_bars(bars)
+        if buy or sell:
+            out.append({"code": code, "name": q.get("name") or code[2:], "period": period,
+                        "buy": buy, "sell": sell})
+    return out
+
+
+def _benchmark(code):
+    """这只票对应的基准指数：沪市主板看上证、科创板看科创50、深市主板看深成、创业板看创业板指。"""
+    c = code[2:]
+    if c.startswith("688"):
+        return "sh000688"
+    if c.startswith(("300", "301")):
+        return "sz399006"
+    if code.startswith("sh"):
+        return "sh000001"
+    return "sz399001"
+
+
+# 交易所「严重异常波动」的偏离值标准：10 日内累计偏离 +100% / -50%，30 日内 +200% / -70%
+EXTREMES = ((10, 100.0, -50.0, "10 日"), (30, 200.0, -70.0, "30 日"))
+
+
+def _cum_dev(stock_bars, bench_bars, days):
+    """最近 days 个交易日的累计偏离值（个股每天涨跌幅 - 基准指数每天涨跌幅，加起来）。
+    bars 是 _bars() 的 [(键, 收盘, 最高, 最低)]。"""
+    smap = {b[0]: b[1] for b in stock_bars}
+    bmap = {b[0]: b[1] for b in bench_bars}
+    dates = sorted(set(smap) & set(bmap))[-(days + 1):]
+    if len(dates) < days + 1:
+        return None
+    return sum((smap[b] / smap[a] - 1) * 100 - (bmap[b] / bmap[a] - 1) * 100
+               for a, b in zip(dates, dates[1:]))
+
+
+def _with_today(bars, price):
+    """日 K 里没有今天（同花顺这类）就用实时价补一根，让累计偏离算上今天的涨跌。"""
+    today = time.strftime("%Y%m%d")
+    if price and (not bars or bars[-1][0] < today):
+        bars = bars + [(today, price)]
+    return bars
+
+
+def _code6(code):
+    """六位代码 -> 带市场的代码；北交所（4/8/92 开头）暂时不算。"""
+    c = str(code or "")
+    if not c.isdigit() or len(c) != 6 or c.startswith(("4", "8", "92")):
+        return None
+    return ("sh" if c.startswith(("5", "6", "9")) else "sz") + c
+
+
+def fetch_market_extremes(proxy, margin=10.0, prefilter=60.0, cap=80):
+    """全市场里「今天可能触发严重异常波动」的标的。
+
+    交易所口径：10 个交易日内收盘涨跌幅偏离值累计 +100% / -50%，30 个交易日内 +200% / -70%。
+    全市场逐个拉日 K 太慢：先用全市场快照里的 60 日涨跌幅预筛（prefilter，默认 60 个百分点）——
+    10 日能走到 ±100% 的票，60 日通常也很大；预筛不出来时退而按今日涨跌幅取最活跃的 cap 只。
+    margin：离标准还差多少个百分点以内算「可能触发」。
+    返回 [{code, name, today, dev10, dev30, rules, over}]，按离标准最近的排。港股、北交所不算。
+    """
+    rows = fetch_market_rows(proxy)
+
+    def num(v):
+        return float(v) if isinstance(v, (int, float)) else None
+
+    pool = [(c, n, num(p), num(m), num(px)) for c, n, p, m, px in rows if _code6(c)]
+    cand = [r for r in pool if r[3] is not None and abs(r[3]) >= prefilter]
+    if cand:
+        cand.sort(key=lambda r: -abs(r[3]))
+    else:
+        cand = sorted([r for r in pool if r[2] is not None], key=lambda r: -abs(r[2]))[:cap]
+    cand = cand[:cap]
+    bench_q = {}
+    try:
+        bench_q = {c: d["price"] for c, d in qq_quotes(
+            proxy, ["sh000001", "sz399001", "sz399006", "sh000688"]).items()}
+    except net.ERRORS:
+        pass
+    bench = {}
+    for b in ("sh000001", "sz399001", "sz399006", "sh000688"):
+        try:
+            bench[b] = _with_today(_daily_bars(proxy, b, n=45), bench_q.get(b))
+        except net.ERRORS:
+            pass
+
+    def one(row):
+        code6, name, pct, _, px = row
+        code = _code6(code6)
+        b = _benchmark(code)
+        if b not in bench:
+            return None
+        try:
+            bars = _with_today(_daily_bars(proxy, code, n=45), px)
+        except net.ERRORS:
+            return None
+        devs = {days: _cum_dev(bars, bench[b], days) for days, _, _, _ in EXTREMES}
+        if all(v is None for v in devs.values()):
+            return None
+        rules = []
+        for days, up, down, label in EXTREMES:
+            dv = devs.get(days)
+            if dv is None:
+                continue
+            if dv >= up - margin:
+                rules.append({"label": label, "dev": dv, "threshold": up, "kind": "up",
+                              "need": up - dv})
+            elif dv <= down + margin:
+                rules.append({"label": label, "dev": dv, "threshold": down, "kind": "down",
+                              "need": dv - down})
+        if not rules:
+            return None
+        rules.sort(key=lambda r: r["need"])
+        return {"code": code, "name": name or code[2:], "today": pct, "dev10": devs.get(10),
+                "dev30": devs.get(30), "rules": rules, "over": rules[0]["need"] <= 0}
+
+    out = [x for x in pmap(one, cand, workers=6) if x]
+    out.sort(key=lambda r: r["rules"][0]["need"])
+    return out
+
+
+def norm_name(n):
+    """「IT服务Ⅲ」「IT服务Ⅱ」去掉末尾的罗马数字，当同一个板块。"""
+    return re.sub(r"[ⅠⅡⅢⅣⅤ]+$", "", n or "")
+
+
+def dedupe_boards(boards):
+    """「IT服务Ⅲ」「IT服务Ⅱ」只留一个（显示用）。"""
+    seen, out = set(), []
+    for b in boards:
+        base = norm_name(b.get("name"))
+        if base not in seen:
+            seen.add(base)
+            out.append(b)
+    return out
+
+
+def fetch_members(proxy, board, limit=30):
+    """板块里的个股，按涨幅排 -> (列表, 来源)。
+    东财的板块（代码 BK 开头）查东财；东财断了，按板块名去新浪找同名行业。新浪的板块直接查新浪。"""
+    code = board.get("code") or ""
+    if code.startswith("BK"):
+        q = urllib.parse.urlencode({"pn": 1, "pz": limit, "po": 1, "np": 1, "fltt": 2, "invt": 2,
+                                    "fid": "f3", "fs": "b:" + code, "fields": "f2,f3,f6,f8,f12,f14,f62"})
+        try:
+            rows = _eastmoney("https://push2.eastmoney.com/api/qt/clist/get?" + q, proxy)
+            return [{"code": r.get("f12"), "name": r.get("f14"), "price": r.get("f2"), "pct": r.get("f3"),
+                     "amount": r.get("f6"), "turnover": r.get("f8"), "inflow": r.get("f62")}
+                    for r in rows], "东财"
+        except net.ERRORS:
+            base = norm_name(board.get("name"))
+            same = [b for b in _sina_boards(proxy) if norm_name(b["name"]) == base]
+            if not same:
+                raise OSError("东财暂时连不上，新浪也没有「%s」这个板块" % base)
+            code = same[0]["code"]
+    q = urllib.parse.urlencode({"page": 1, "num": limit, "sort": "changepercent", "asc": 0, "node": code})
+    raw = net.get_bytes("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                        "Market_Center.getHQNodeData?" + q, proxy, headers=SINA_REF)
+    out = []
+    for r in json.loads(raw.decode("gb18030", "replace") or "[]"):
+        def num(k):
+            try:
+                return float(r.get(k))
+            except (TypeError, ValueError):
+                return None
+        out.append({"code": r.get("code"), "name": r.get("name"), "price": num("trade"),
+                    "pct": num("changepercent"), "amount": num("amount"), "turnover": num("turnoverratio"),
+                    "inflow": None})
+    return out, "新浪"
+
+
+# ---------------------------------------------------------------------- 分时
+# 一天的分时统一成 [(HHMM, 价格, 这段时间的成交额)]：同花顺 / 东财 / 腾讯是每分钟，新浪是 5 分钟 K 线（HHMM 是这根的结束时刻）
+def _em_trends(proxy, code, ndays):
+    """东财 push2his 分时 -> (昨收, {YYYYMMDD: 分时})。"""
+    q = urllib.parse.urlencode({"secid": ("1." if code.startswith("sh") else "0.") + code[2:], "ndays": ndays,
+                                "fields1": "f1,f2,f8", "fields2": "f51,f53,f57", "iscr": 0})
+    d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/trends2/get?" + q, proxy,
+                                      timeout=15, retry=False))
+    data = d.get("data") or {}
+    days = {}
+    for row in data.get("trends") or []:
+        t, price, amt = row.split(",")[:3]
+        day, hm = t.split()
+        hm = hm.replace(":", "")
+        if hm <= "1500":
+            days.setdefault(day.replace("-", ""), []).append((hm, float(price), float(amt)))
+    if not days:
+        raise OSError("东财没返回分时")
+    return data.get("preClose"), days
+
+
+def _sina_bars(proxy, code, n):
+    """新浪 5 分钟 K 线（最近 n 根）-> {YYYYMMDD: 分时}。"""
+    q = urllib.parse.urlencode({"symbol": code, "scale": 5, "ma": "no", "datalen": n})
+    rows = net.get_json("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?" + q,
+                        proxy, timeout=15)
+    days = {}
+    for r in rows or []:
+        day, hm = r["day"].split()
+        days.setdefault(day.replace("-", ""), []).append(
+            (hm[:5].replace(":", ""), float(r["close"]), float(r["amount"])))
+    if not days:
+        raise OSError("新浪没返回 K 线")
+    return days
+
+
+def _qq_days(proxy, code):
+    """腾讯 5 日分时（给的是累计成交额，这里拆回每分钟）-> {YYYYMMDD: 分时}。前几天分时的最后兜底。"""
+    d = net.get_json("https://web.ifzq.gtimg.cn/appstock/app/day/query?code=" + code, proxy, timeout=15)
+    days = {}
+    for day in ((d.get("data") or {}).get(code) or {}).get("data") or []:
+        last, mins = 0.0, []
+        for p in day.get("data") or []:
+            f = p.split()
+            if len(f) >= 4 and f[0] <= "1500":
+                cum = float(f[3])
+                mins.append((f[0], float(f[1]), cum - last))
+                last = cum
+        if mins:
+            days[day["date"]] = mins
+    if not days:
+        raise OSError("腾讯没返回分时")
+    return days
+
+
+def qq_quotes(proxy, codes):
+    """腾讯实时行情 -> {sh000001: {...}}。GBK；字段 1 名称、3 现价、30 时间、32 涨跌幅、37 成交额（万元）。"""
+    raw = net.get_bytes("https://qt.gtimg.cn/q=" + ",".join(codes), proxy)
+    out = {}
+    for line in raw.decode("gb18030", "replace").splitlines():
+        if '="' not in line:
+            continue
+        code = line.split("=")[0].split("_")[-1]
+        f = line.split('"')[1].split("~")
+        if len(f) < 38:
+            continue
+        try:
+            at = time.mktime(time.strptime(f[30], "%Y%m%d%H%M%S"))
+            ratio = float(f[49]) if len(f) > 49 and f[49] else None      # 量比
+            out[code] = {"name": f[1], "price": float(f[3]), "pct": float(f[32]),
+                         "amount": float(f[37]) * 1e4, "at": int(at),
+                         "high": float(f[33]) if f[33] else None,
+                         "low": float(f[34]) if f[34] else None,
+                         "ratio": ratio if ratio and 0 < ratio < 1000 else None}
+        except (ValueError, IndexError):
+            continue
+    if not out:
+        raise OSError("腾讯没返回行情")
+    return out
+
+
+def _qq_indexes(proxy):
+    q = qq_quotes(proxy, [_secid_code(s) for s in INDEXES])
+    out = []
+    for secid in INDEXES:
+        code = _secid_code(secid)
+        if code not in q:
+            raise OSError("腾讯没返回指数")
+        d = q[code]
+        out.append({"code": code[2:], "name": d["name"], "pct": d["pct"], "price": d["price"],
+                    "amount": d["amount"], "up": None, "down": None, "at": d["at"]})
+    return out
+
+
+def today_minutes(proxy, code):
+    """今天的分时 -> (昨收, 分时, 来源)。东财 -> 同花顺 -> 腾讯 -> 新浪。今天没开盘时分时是空的。"""
+    today = time.strftime("%Y%m%d")
+    try:
+        pre, days = _em_trends(proxy, code, 1)
+        return pre, days.get(today, []), "东财"
+    except net.ERRORS:
+        pass
+    try:
+        c = _ths_code(code)
+        d = _ths("time/%s/last.js" % c, proxy)[c]
+        mins = []
+        if d.get("date") == today:
+            for p in (d.get("data") or "").split(";"):
+                f = p.split(",")
+                if len(f) >= 3 and f[0] <= "1500":                # 1505~1530 是盘后固定价格交易，不算
+                    mins.append((f[0], float(f[1]), float(f[2])))
+        return float(d.get("pre") or 0) or None, mins, "同花顺"
+    except net.ERRORS:
+        pass
+    try:
+        days = _qq_days(proxy, code)
+        past = [d for d in sorted(days) if d < today]
+        return (days[past[-1]][-1][1] if past else None), days.get(today, []), "腾讯"
+    except net.ERRORS:
+        pass
+    days = _sina_bars(proxy, code, 60)
+    past = [d for d in sorted(days) if d < today]
+    return (days[past[-1]][-1][1] if past else None), days.get(today, []), "新浪"
+
+
+def history_days(proxy, code, n=4):
+    """今天之前最近 n 个交易日的分时 -> [(YYYYMMDD, 分时)]，新的在前。一天只拉一次（缓存）。
+    顺序：东财 -> 腾讯 -> 新浪（同花顺没有多日分时）。"""
+    today = time.strftime("%Y%m%d")
+    hit = _cache["hist"].get(code)
+    if hit and hit[0] == today:
+        return hit[1]
+    days = None
+    for get in (lambda: _em_trends(proxy, code, n + 1)[1], lambda: _qq_days(proxy, code),
+                lambda: _sina_bars(proxy, code, 48 * (n + 1))):
+        try:
+            days = get()
+            break
+        except net.ERRORS:
+            continue
+    if days is None:
+        raise OSError("前几天的分时拉不到")
+    out = [(d, days[d]) for d in sorted(days, reverse=True) if d < today][:n]
+    _cache["hist"][code] = (today, out)
+    return out
+
+
+def _tmin(hhmm):
+    """HHMM -> 开盘后第几个交易分钟（午休不算）：0930 -> 0，1130 / 1300 -> 120，1500 -> 240。"""
+    m = int(hhmm[:2]) * 60 + int(hhmm[2:])
+    return m - 570 if m <= 690 else 120 if m < 780 else m - 660
+
+
+def _cum(mins, hhmm):
+    """到 hhmm 为止的累计成交额。"""
+    return sum(a for t, _, a in mins if t <= hhmm)
+
+
+def _last5(mins, hhmm):
+    """到 hhmm 为止最近 5 个交易分钟的成交额（跨午休也对）。"""
+    end = _tmin(hhmm)
+    return sum(a for t, _, a in mins if end - 5 < _tmin(t) <= end)
+
+
+# ---------------------------------------------------------------------- 量能
+def fetch_volume_profile(proxy):
+    """前几天两市（上证 + 深证成指）的分时 -> {"days": [(日期, {"HHMM": 两市累计成交额})...]}，新的在前。"""
+    merged = {}
+    for code in VOL_CODES:
+        for day, mins in history_days(proxy, code):
+            cum, run = merged.setdefault(day, {}), 0.0
+            for t, _, a in mins:
+                run += a
+                cum[t] = cum.get(t, 0.0) + run
+    return {"days": sorted(merged.items(), reverse=True)}
+
+
+def _at_or_before(cum, hhmm):
+    keys = [k for k in cum if k <= hhmm]
+    return cum[max(keys)] if keys else None
+
+
+def volume_view(idx, profile, now=None):
+    """当前两市成交额、推算的全天成交额、和昨天同一时刻比。
+
+    推算：前几个交易日里，到这一分钟时成交额占全天的比例取平均，现在的累计额除以它。
+    开盘 15 分钟内比例太小、误差大，不推算。"""
+    amt = {i["code"]: i.get("amount") for i in idx}
+    if not all(isinstance(amt.get(c[2:]), (int, float)) for c in VOL_CODES):
+        return None
+    now_amt = sum(amt[c[2:]] for c in VOL_CODES)
+    t = time.localtime(now or time.time())
+    hhmm = "%02d%02d" % (t.tm_hour, t.tm_min)
+    hhmm = min(max(hhmm, "0930"), "1500")
+    if "1130" < hhmm < "1300":
+        hhmm = "1130"
+    today = time.strftime("%Y%m%d", t)
+    past = [(d, cum) for d, cum in (profile or {}).get("days", []) if d != today and cum.get("1500")]
+    out = {"now": now_amt, "pred": None, "yday": None, "yday_same": None, "vs": None}
+    if not past:
+        return out
+    yd = past[0][1]
+    out["yday"] = yd["1500"]
+    out["yday_same"] = _at_or_before(yd, hhmm)
+    if out["yday_same"]:
+        out["vs"] = (now_amt / out["yday_same"] - 1) * 100
+    fracs = [_at_or_before(cum, hhmm) / cum["1500"] for _, cum in past[:4] if _at_or_before(cum, hhmm)]
+    if hhmm >= "1500":
+        out["pred"] = now_amt
+    elif fracs and hhmm >= "0945":
+        out["pred"] = now_amt / (sum(fracs) / len(fracs))
+    return out
+
+
+# ---------------------------------------------------------------------- 国家队 ETF
+def etf_list(cfg):
+    """config 的 watch_etfs -> {sh510300: 显示名}。可以写字典 {代码: 名} 或者代码列表；代码带不带 sh/sz 都行
+    （5 开头沪市、1 开头深市）。名字没写就用默认名单里的，再没有就用代码。没配用默认名单，配成空的就不盯。"""
+    conf = cfg.get("watch_etfs")
+    if conf is None:
+        return dict(ETFS)
+    items = conf.items() if isinstance(conf, dict) else ((c, "") for c in conf or [])
+    out = {}
+    for code, name in items:
+        code = str(code).strip().lower()
+        if code.isdigit():
+            code = ("sh" if code.startswith("5") else "sz") + code
+        out[code] = name or ETFS.get(code) or code[2:]
+    return out
+
+
+def fetch_etf(proxy, code, name):
+    """一只 ETF 现在的价格、涨跌、成交额，以及和前几天同一时刻比：
+        ratio  到现在的累计成交额 / 前几天到同一分钟的平均
+        burst  最近 5 分钟成交额 / 前几天同一时段 5 分钟的平均；burst_amt 是最近 5 分钟成交了多少
+    """
+    pre, now, _ = today_minutes(proxy, code)
+    out = {"code": code, "name": name}
+    if not now:
+        return out                                                 # 今天没开盘
+    hhmm, price = now[-1][0], now[-1][1]
+    amount = _cum(now, hhmm)
+    out.update(price=price, amount=amount, ratio=None, burst=None, burst_amt=_last5(now, hhmm),
+               pct=round((price / pre - 1) * 100, 2) if pre else None)
+    try:
+        past = [m for _, m in history_days(proxy, code)]
+    except net.ERRORS:
+        past = []
+    same = [x for x in (_cum(m, hhmm) for m in past) if x]
+    if same:
+        out["ratio"] = amount / (sum(same) / len(same))
+    base = [x for x in (_last5(m, hhmm) for m in past) if x]
+    if base:
+        out["burst"] = out["burst_amt"] / (sum(base) / len(base))
+    return out
+
+
+def fetch_etfs(proxy, etfs):
+    def one(item):
+        code, name = item
+        try:
+            return fetch_etf(proxy, code, name)
+        except net.ERRORS:
+            return {"code": code, "name": name, "error": True}
+    return pmap(one, list(etfs.items()))
+
+
+# ---------------------------------------------------------------------- 收盘价
+def _em_prices(proxy, codes):
+    q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f12",
+                                "secids": ",".join(("1." if c.startswith("sh") else "0.") + c[2:]
+                                                   for c in codes)})
+    rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
+    by6 = {str(r.get("f12")): r.get("f2") for r in rows
+           if isinstance(r.get("f2"), (int, float)) and r["f2"] > 0}
+    return {c: by6[c[2:]] for c in codes if c[2:] in by6}
+
+
+def fetch_prices(proxy, codes):
+    """收盘价 {sh510300: 价}。东财 -> 同花顺 -> 腾讯 -> 新浪。"""
+    try:
+        out = _em_prices(proxy, codes)
+    except net.ERRORS:
+        out = {}
+
+    def ths(code):
+        try:
+            return code, float(ths_realhead(proxy, code)["10"])
+        except net.ERRORS:
+            return code, None
+    miss = [c for c in codes if c not in out]
+    if miss:
+        out.update({c: p for c, p in pmap(ths, miss) if p})
+    miss = [c for c in codes if c not in out]
+    if miss:
+        try:
+            out.update({c: d["price"] for c, d in qq_quotes(proxy, miss).items() if d["price"] > 0})
+        except net.ERRORS:
+            pass
+        miss = [c for c in miss if c not in out]
+    if miss:
+        try:
+            for code, f in sina_quotes(proxy, miss):
+                try:
+                    if float(f[3]) > 0:
+                        out[code] = float(f[3])
+                except (ValueError, IndexError):
+                    continue
+        except net.ERRORS:
+            pass
+    return out
