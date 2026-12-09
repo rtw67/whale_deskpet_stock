@@ -57,6 +57,7 @@ desktop-pet 的 config.json 里：
                                    免得全是细分小行业（新浪数据没有成交额时不筛）
     watch_max_alerts     2         板块每轮最多报几个
     watch_market_seconds 240       全市场涨跌统计（家数、区间分布、涨停跌停）多久刷新一次，只在盘面看、不提醒
+    盘面布局在窗口里点「布局」调（↑↓ 挪、⇄ 换栏、× 隐藏），存在 data/stock_board_layout.json
 
     自选股监控（盯盘时看自选列表，数据取自 DSA .env 的 STOCK_LIST；港股不统计）：
     watch_stocks         true      要不要盯自选股
