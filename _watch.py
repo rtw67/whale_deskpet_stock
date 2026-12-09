@@ -28,6 +28,7 @@ from deskpet import net
 
 import _dsa as dsa
 import _market as market
+import _strategy as strategy
 from _common import Poller, fmt_amount, fmt_inflow, fmt_points, in_session
 
 MAIN_IDX = ("上证指数", "深证成指", "创业板指")     # 异动只报这三条，其余只在盘面窗口看
@@ -77,6 +78,11 @@ class Watcher(Poller):
             return "休市"
         return "盯盘中" if self.enabled else "已暂停"
 
+    def quote_today(self):
+        """最近一次拉到的指数行情是不是今天的（节假日、周末不是：自动跑的东西就别跑了）。"""
+        at = self.idx[0].get("at") if self.idx else None
+        return bool(at) and time.strftime("%Y-%m-%d", time.localtime(at)) == time.strftime("%Y-%m-%d")
+
     def due(self, now):
         return self.enabled and in_session()
 
@@ -115,22 +121,20 @@ class Watcher(Poller):
                 quote_day = time.strftime("%Y-%m-%d", time.localtime(idx[0]["at"])) \
                     if idx and idx[0].get("at") else ""
                 if cfg.get("watch_signals", True) and quote_day == today:
-                    for period, key in self._signal_plans(time.time(), cfg):
-                        try:
-                            got = market.fetch_signals(
-                                proxy, codes, res.get("stocks") or self.stocks,
-                                cfg.get("watch_signal_periods"), only={period})
-                        except net.ERRORS:
-                            continue
-                        res.setdefault("signals", []).extend(got)
-                        res.setdefault("signals_done", []).append(key)
+                    plans = self._signal_plans(time.time(), cfg)
+                    if plans:                                      # 自定策略（strategies/*.py）里盯自选的那些
+                        res["signals"] = strategy.run_watch(
+                            proxy, codes, res.get("stocks") or self.stocks,
+                            {period for period, _ in plans}, cfg, self.pet.log)
+                        res["signals_done"] = [key for _, key in plans]
         if cfg.get("watch_extremes", True) and \
                 time.time() - self.ext_at >= float(cfg.get("watch_stock_seconds", 300)):
             try:
+                margin = cfg.get("watch_extreme_margin")
                 res["extremes"] = market.fetch_market_extremes(
-                    proxy, float(cfg.get("watch_extreme_margin", 10)),
+                    proxy, float(margin) if margin is not None else None,
                     float(cfg.get("watch_extreme_prefilter", 60)),
-                    int(cfg.get("watch_extreme_cap", 80)))
+                    int(cfg.get("watch_extreme_cap", 150)))
             except net.ERRORS:
                 pass
         day = time.strftime("%Y-%m-%d")
@@ -317,8 +321,9 @@ class Watcher(Poller):
         for s in signals:
             buy = [x for x in s["buy"] if self._sig_new(day, s["code"], s.get("period"), x)]
             sell = [x for x in s["sell"] if self._sig_new(day, s["code"], s.get("period"), x)]
-            if buy or sell:
-                fresh.append(dict(s, buy=buy, sell=sell))
+            info = [x for x in s.get("info") or [] if self._sig_new(day, s["code"], s.get("period"), x)]
+            if buy or sell or info:
+                fresh.append(dict(s, buy=buy, sell=sell, info=info))
         if not fresh:
             self.pet.log("自选买卖点：没有新信号")
             return
@@ -329,6 +334,8 @@ class Watcher(Poller):
                 parts.append("买点 " + "、".join(s["buy"]))
             if s["sell"]:
                 parts.append("卖点 " + "、".join(s["sell"]))
+            if s["info"]:
+                parts.append("、".join(s["info"]))
             period = market.PERIOD_NAME.get(s.get("period"), "")
             lines.append("「%s」%s%s" % (s["name"], period + "：" if period else "", "；".join(parts)))
         text = "自选买卖点（%s）\n%s" % (time.strftime("%H:%M"), "\n".join(lines))
@@ -340,8 +347,9 @@ class Watcher(Poller):
         self.pet.cheer(1.5)
 
     def _check_extremes(self, now):
-        """全市场里「今天还可能触发」交易所严重异常波动标准的才提醒：
-        10 日内偏离 +100% / -50%、30 日内 +200% / -70%。已经触发的只在盘面里看，不冒气泡。
+        """全市场严重异常波动（只看上涨）的提醒，已经触发的只在盘面里看：
+            10 日偏离 +100% / 30 日 +200%：今天还差的在涨停幅度以内才报（今天够得着）
+            10 日内 3 次上涨异常波动：已经有 2 次（卡在门口）就报，附带当前窗口还差多少
         每只每条每天只说一次，每轮最多几条。"""
         cap = int(self.cfg.get("watch_extreme_max_alerts", 3))
         sent = 0
@@ -349,17 +357,20 @@ class Watcher(Poller):
             if sent >= cap:
                 break
             for r in e["rules"]:
-                if r["need"] <= 0:                       # 已经触发了：盘面能看到，不提醒
+                if r["need"] <= 0 or r["need"] > e.get("limit", 10):   # 已经触发 / 今天涨停也够不着：只在盘面看
                     continue
-                key = ("extreme", e["code"], r["label"], r["kind"])
+                key = ("extreme", e["code"], r["label"])
                 if key in self.crossed:
                     continue
                 self.crossed.add(key)
-                self._alert("extreme:%s:%s:%s" % (e["code"], r["label"], r["kind"]), now,
-                            "「%s」%s偏离 %+.1f%%，今天%s %.1f%% 就触发严重异常波动" % (
-                                e["name"], r["label"], r["dev"],
-                                "再涨" if r["kind"] == "up" else "再跌", r["need"]),
-                            urgent=True)
+                if r["rule"] == "triple":
+                    text = "「%s」10 日内已 %d 次上涨异常波动（%s），再一次即严重异常波动；当前窗口差 %.1f%%" % (
+                        e["name"], int(r["dev"]), "、".join(d[4:6] + "-" + d[6:8] for d in r["dates"]),
+                        r["need"])
+                else:
+                    text = "「%s」%s偏离 %+.1f%%，今天再涨 %.1f%% 就触发严重异常波动" % (
+                        e["name"], r["label"], r["dev"], r["need"])
+                self._alert("extreme:%s:%s" % (e["code"], r["label"]), now, text, urgent=True)
                 sent += 1
                 if sent >= cap:
                     break

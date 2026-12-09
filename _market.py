@@ -23,7 +23,7 @@ import time
 import urllib.parse
 
 from deskpet import net
-from deskpet.util import data_path, load_json
+from deskpet.util import data_path, load_json, save_json
 
 from _common import Pause, pmap
 
@@ -448,84 +448,7 @@ def _bars(proxy, code, period="day", n=70):
     raise OSError("%s 的 %s 拉不到" % (code, PERIOD_NAME.get(period, period)))
 
 
-# ---------------------------------------------------------------------- 买卖点信号
-def _ema_series(vals, n):
-    out, k, e = [], 2.0 / (n + 1), vals[0]
-    for i, v in enumerate(vals):
-        if i:
-            e = v * k + e * (1 - k)
-        out.append(e)
-    return out
-
-
-def _rsi(closes, n=14):
-    """RSI（Wilder 平滑）。"""
-    if len(closes) <= n:
-        return None
-    gains = sum(max(closes[i] - closes[i - 1], 0) for i in range(1, n + 1)) / n
-    losses = sum(max(closes[i - 1] - closes[i], 0) for i in range(1, n + 1)) / n
-    for i in range(n + 1, len(closes)):
-        g = max(closes[i] - closes[i - 1], 0)
-        l = max(closes[i - 1] - closes[i], 0)
-        gains = (gains * (n - 1) + g) / n
-        losses = (losses * (n - 1) + l) / n
-    if losses == 0:
-        return 100.0
-    return 100.0 - 100.0 / (1 + gains / losses)
-
-
-def _kdj(bars, n=9):
-    """KDJ(9,3,3) -> (K, D, J)，用整段日 K 递推。"""
-    k = d = 50.0
-    for i, (_, close, high, low) in enumerate(bars):
-        window = bars[max(0, i - n + 1):i + 1]
-        hi = max(b[2] for b in window)
-        lo = min(b[3] for b in window)
-        rsv = (close - lo) / (hi - lo) * 100 if hi > lo else 50.0
-        k = 2.0 / 3 * k + 1.0 / 3 * rsv
-        d = 2.0 / 3 * d + 1.0 / 3 * k
-    return k, d, 3 * k - 2 * d
-
-
-def _signals_from_bars(bars):
-    """日 K -> ([买点], [卖点])，每个元素是一句信号说明。"""
-    closes = [b[1] for b in bars]
-    buy, sell = [], []
-    if len(closes) >= 21:                                  # 均线金叉 / 死叉（MA5 / MA20）
-        ma5 = sum(closes[-5:]) / 5
-        ma5_prev = sum(closes[-6:-1]) / 5
-        ma20 = sum(closes[-20:]) / 20
-        ma20_prev = sum(closes[-21:-1]) / 20
-        if ma5_prev <= ma20_prev and ma5 > ma20:
-            buy.append("均线金叉")
-        elif ma5_prev >= ma20_prev and ma5 < ma20:
-            sell.append("均线死叉")
-        if closes[-2] <= ma20_prev and closes[-1] > ma20:  # 20 日线
-            buy.append("上穿 20 日线")
-        elif closes[-2] >= ma20_prev and closes[-1] < ma20:
-            sell.append("跌破 20 日线")
-    if len(closes) >= 35:                                  # MACD(12,26,9) 金叉 / 死叉
-        dif = [a - b for a, b in zip(_ema_series(closes, 12), _ema_series(closes, 26))]
-        dea = _ema_series(dif, 9)
-        if dif[-2] <= dea[-2] and dif[-1] > dea[-1]:
-            buy.append("MACD 金叉")
-        elif dif[-2] >= dea[-2] and dif[-1] < dea[-1]:
-            sell.append("MACD 死叉")
-    r = _rsi(closes)                                       # RSI(14) 超买超卖
-    if r is not None:
-        if r < 30:
-            buy.append("RSI 超卖 %.0f" % r)
-        elif r > 70:
-            sell.append("RSI 超买 %.0f" % r)
-    if len(bars) >= 9:                                     # KDJ J 值过高 / 过低
-        _, _, j = _kdj(bars)
-        if j < 0:
-            buy.append("KDJ J 值过低 %.0f" % j)
-        elif j > 100:
-            sell.append("KDJ J 值过高 %.0f" % j)
-    return buy, sell
-
-
+# ---------------------------------------------------------------------- K 线最后一根
 def _update_live_bar(bars, period, today, price, high, low):
     """用实时价更新正在走的这一根 K 线（没有就补上一根），免得信号用的是上一根的收盘价。"""
     if not price:
@@ -549,37 +472,6 @@ def _update_live_bar(bars, period, today, price, high, low):
     return bars + [(today, price, price, price)]
 
 
-def fetch_signals(proxy, codes, quotes=None, periods=None, only=None):
-    """自选股的买卖点信号 -> [{code, name, period, buy, sell}]，只返回有信号的。
-
-    均线金叉/死叉（MA5/MA20）、MACD(12,26,9) 金叉/死叉、RSI(14) 超买超卖、上穿/跌破 20 日线、
-    KDJ(9,3,3) 的 J 值过高/过低。K 线周期跟着自选分级走：日标的 30 分 K、周标的日 K、月标的周 K
-    （watch_signal_periods 可以改）。only 只算指定的周期（{"30m"} / {"day"} / {"week"}）。
-    用当时的价格当最后一根 K 的收盘。
-    """
-    quotes = quotes or {}
-    today = time.strftime("%Y%m%d")
-    out = []
-    for c in codes:
-        code = a_share(c)
-        if not code or code.startswith("bj"):
-            continue
-        q = quotes.get(code) or {}
-        period, _ = signal_period_for(code, periods)
-        if only and period not in only:
-            continue
-        try:
-            bars = _bars(proxy, code, period, n=90 if period == "30m" else 70)
-        except net.ERRORS:
-            continue
-        bars = _update_live_bar(bars, period, today, q.get("price"), q.get("high"), q.get("low"))
-        buy, sell = _signals_from_bars(bars)
-        if buy or sell:
-            out.append({"code": code, "name": q.get("name") or code[2:], "period": period,
-                        "buy": buy, "sell": sell})
-    return out
-
-
 def _benchmark(code):
     """这只票对应的基准指数：沪市主板看上证、科创板看科创50、深市主板看深成、创业板看创业板指。"""
     c = code[2:]
@@ -592,20 +484,48 @@ def _benchmark(code):
     return "sz399001"
 
 
-# 交易所「严重异常波动」的偏离值标准：10 日内累计偏离 +100% / -50%，30 日内 +200% / -70%
-EXTREMES = ((10, 100.0, -50.0, "10 日"), (30, 200.0, -70.0, "30 日"))
+# 交易所「严重异常波动」（只看上涨）：
+#   10 个交易日内收盘价涨跌幅偏离值累计 +100%；30 个交易日内 +200%；
+#   10 个交易日内 3 次同向（上涨）异常波动。异常波动 = 连续 3 个交易日偏离值累计 +20%
+#   （创业板、科创板 +30%），触发后从下一个交易日重新数。
+EXTREMES = ((10, 100.0, "10 日"), (30, 200.0, "30 日"))
 
 
-def _cum_dev(stock_bars, bench_bars, days):
-    """最近 days 个交易日的累计偏离值（个股每天涨跌幅 - 基准指数每天涨跌幅，加起来）。
+def _dev_series(stock_bars, bench_bars, days=31):
+    """最近 days 个交易日每天的偏离值 [(日期, 个股涨跌幅 - 基准指数涨跌幅)]，旧的在前。
     bars 是 _bars() 的 [(键, 收盘, 最高, 最低)]。"""
     smap = {b[0]: b[1] for b in stock_bars}
     bmap = {b[0]: b[1] for b in bench_bars}
     dates = sorted(set(smap) & set(bmap))[-(days + 1):]
-    if len(dates) < days + 1:
-        return None
-    return sum((smap[b] / smap[a] - 1) * 100 - (bmap[b] / bmap[a] - 1) * 100
-               for a, b in zip(dates, dates[1:]))
+    return [(b, (smap[b] / smap[a] - 1) * 100 - (bmap[b] / bmap[a] - 1) * 100)
+            for a, b in zip(dates, dates[1:])]
+
+
+def _cum_dev(stock_bars, bench_bars, days):
+    """最近 days 个交易日的累计偏离值。数据不够 days 天返回 None。"""
+    ser = _dev_series(stock_bars, bench_bars, days)
+    return sum(d for _, d in ser) if len(ser) >= days else None
+
+
+def _abnormal_threshold(code):
+    """一次（上涨）异常波动的 3 日累计偏离标准：创业板、科创板 30%，其余 20%。"""
+    return 30.0 if code[2:].startswith(("300", "301", "688")) else 20.0
+
+
+def _abnormal_count(series, th, days=10):
+    """最近 days 个交易日里触发了几次上涨异常波动，和现在这个 3 日窗口已经攒了多少。
+
+    按交易所的数法：连续 3 个交易日偏离值累计达到 th 就算一次，触发后从下一个交易日重新数。
+    返回 (触发日期列表（在最近 days 天里的）, 当前窗口 [偏离值...]（最多 2 天，第 3 天就是明天/今天）)。
+    """
+    trig, win = [], []
+    for day, d in series:
+        win = (win + [d])[-3:]
+        if len(win) == 3 and sum(win) >= th:
+            trig.append(day)
+            win = []
+    recent = [d for d, _ in series[-days:]]
+    return [t for t in trig if t in recent], win[-2:]
 
 
 def _with_today(bars, price):
@@ -624,27 +544,98 @@ def _code6(code):
     return ("sh" if c.startswith(("5", "6", "9")) else "sz") + c
 
 
-def fetch_market_extremes(proxy, margin=10.0, prefilter=60.0, cap=80):
-    """全市场里「今天可能触发严重异常波动」的标的。
+ABNORMAL_RE = re.compile(r"涨幅偏离值累计达到\d+%")
 
-    交易所口径：10 个交易日内收盘涨跌幅偏离值累计 +100% / -50%，30 个交易日内 +200% / -70%。
-    全市场逐个拉日 K 太慢：先用全市场快照里的 60 日涨跌幅预筛（prefilter，默认 60 个百分点）——
-    10 日能走到 ±100% 的票，60 日通常也很大；预筛不出来时退而按今日涨跌幅取最活跃的 cap 只。
-    margin：离标准还差多少个百分点以内算「可能触发」。
-    返回 [{code, name, today, dev10, dev30, rules, over}]，按离标准最近的排。港股、北交所不算。
+
+def fetch_abnormal_triggers(proxy, days=45):
+    """龙虎榜里的「上涨异常波动」（连续 3 个交易日涨幅偏离值累计达到 20% / 30%）——交易所官方口径。
+    -> {六位代码: {"name": 名称, "dates": [YYYYMMDD, ...]}}。东财 datacenter（和 push2 不是一台服务器）。
+    半小时内用缓存。"""
+    hit = _cache.get("abnormal")
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    since = time.strftime("%Y-%m-%d", time.localtime(time.time() - days * 86400))
+    out, page = {}, 1
+    while True:
+        q = urllib.parse.urlencode({"reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
+                                    "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,EXPLANATION",
+                                    "filter": "(TRADE_DATE>='%s')" % since, "pageNumber": page,
+                                    "pageSize": 500, "sortColumns": "TRADE_DATE", "sortTypes": -1,
+                                    "source": "WEB", "client": "WEB"})
+        d = net.get_json("https://datacenter-web.eastmoney.com/api/data/v1/get?" + q, proxy, timeout=20)
+        res = (d or {}).get("result") or {}
+        for r in res.get("data") or []:
+            if not ABNORMAL_RE.search(r.get("EXPLANATION") or ""):
+                continue
+            e = out.setdefault(str(r.get("SECURITY_CODE")), {"name": r.get("SECURITY_NAME_ABBR"), "dates": []})
+            day = str(r.get("TRADE_DATE") or "")[:10].replace("-", "")
+            if day and day not in e["dates"]:
+                e["dates"].append(day)
+        if page >= int(res.get("pages") or 1) or page >= 10:
+            break
+        page += 1
+    for e in out.values():
+        e["dates"].sort()
+    _cache["abnormal"] = (time.time(), out)
+    return out
+
+
+EXTREME_POOL = "stock_extreme_pool.json"     # 严重异动的候选池：{六位代码: 最后一次够格的日期}
+POOL_DAYS = 45                                # 候选在池子里留多少天（30 个交易日的规则要回看这么久）
+
+
+def _extreme_pool(rows, prefilter, today, abnormal=None):
+    """更新并返回候选池。进池：60 日涨幅 ≥ prefilter（东财有这一列时）、今天涨幅 ≥ 7%（快涨停的票）、
+    近 45 天上过「上涨异常波动」龙虎榜的。东财 push2 断了只有新浪快照（没有 60 日涨幅）也不怕漏。"""
+    pool = load_json(data_path(EXTREME_POOL), {}) or {}
+    for c, _, pct, m60, _ in rows:
+        if (isinstance(m60, (int, float)) and m60 >= prefilter) or (isinstance(pct, (int, float)) and pct >= 7):
+            pool[c] = today
+    for c, e in (abnormal or {}).items():
+        pool[c] = max(pool.get(c, ""), e["dates"][-1])
+    cutoff = time.strftime("%Y%m%d", time.localtime(time.time() - POOL_DAYS * 86400))
+    pool = {c: d for c, d in pool.items() if d >= cutoff and _code6(c)}
+    save_json(data_path(EXTREME_POOL), pool)
+    return pool
+
+
+def _today_price(bars, px, pct):
+    """今天的价格：快照里有现价就用；只有涨跌幅（新浪）就用昨收推一个。"""
+    if px:
+        return px
+    today = time.strftime("%Y%m%d")
+    prev = [b for b in bars if b[0] < today]
+    if prev and isinstance(pct, (int, float)):
+        return prev[-1][1] * (1 + pct / 100.0)
+    return None
+
+
+def fetch_market_extremes(proxy, margin=None, prefilter=60.0, cap=150):
+    """全市场里「今天可能触发严重异常波动（上涨）」的标的，以及已经卡在第三次异常波动门口的。
+
+    三条（交易所口径，只看上涨）：
+        10 个交易日偏离值累计 +100%、30 个交易日 +200%：差的幅度在 margin 以内算「今天可能触发」，
+            margin 默认用这只票的单日涨停幅度（今天理论上能涨到的极限）
+        10 个交易日内 3 次上涨异常波动：已经有 2 次的就列出来（它会卡着不敢再触发），
+            附带「当前窗口还差多少」
+    候选：候选池（见 _extreme_pool）+ 今天涨幅最大的一批，最多 cap 只，逐只拉日 K 精算。
+    返回 [{code, name, today, dev10, dev30, abnormal, rules, over}]，按离触发最近的排。港股、北交所不算。
     """
     rows = fetch_market_rows(proxy)
+    today = time.strftime("%Y%m%d")
 
     def num(v):
         return float(v) if isinstance(v, (int, float)) else None
 
-    pool = [(c, n, num(p), num(m), num(px)) for c, n, p, m, px in rows if _code6(c)]
-    cand = [r for r in pool if r[3] is not None and abs(r[3]) >= prefilter]
-    if cand:
-        cand.sort(key=lambda r: -abs(r[3]))
-    else:
-        cand = sorted([r for r in pool if r[2] is not None], key=lambda r: -abs(r[2]))[:cap]
-    cand = cand[:cap]
+    snap = {c: (n, num(p), num(px)) for c, n, p, _, px in rows if _code6(c)}
+    try:
+        abnormal = fetch_abnormal_triggers(proxy)
+    except net.ERRORS:
+        abnormal = None                                   # 龙虎榜拿不到：3 次异动这条自己推算
+    pool = _extreme_pool(rows, prefilter, today, abnormal)
+    movers = sorted((c for c in snap if snap[c][1] is not None), key=lambda c: -snap[c][1])[:40]
+    cand = list(dict.fromkeys(list(pool) + movers))
+    cand = [c for c in cand if c in snap][:cap]
     bench_q = {}
     try:
         bench_q = {c: d["price"] for c, d in qq_quotes(
@@ -658,37 +649,45 @@ def fetch_market_extremes(proxy, margin=10.0, prefilter=60.0, cap=80):
         except net.ERRORS:
             pass
 
-    def one(row):
-        code6, name, pct, _, px = row
+    def one(code6):
+        name, pct, px = snap[code6]
         code = _code6(code6)
         b = _benchmark(code)
         if b not in bench:
             return None
         try:
-            bars = _with_today(_daily_bars(proxy, code, n=45), px)
+            bars = _daily_bars(proxy, code, n=45)
         except net.ERRORS:
             return None
-        devs = {days: _cum_dev(bars, bench[b], days) for days, _, _, _ in EXTREMES}
-        if all(v is None for v in devs.values()):
-            return None
+        bars = _with_today(bars, _today_price(bars, px, pct))
+        series = _dev_series(bars, bench[b], 31)
+        lim = _stock_limit(code, name)
+        room = lim if margin is None else float(margin)
         rules = []
-        for days, up, down, label in EXTREMES:
-            dv = devs.get(days)
-            if dv is None:
-                continue
-            if dv >= up - margin:
-                rules.append({"label": label, "dev": dv, "threshold": up, "kind": "up",
-                              "need": up - dv})
-            elif dv <= down + margin:
-                rules.append({"label": label, "dev": dv, "threshold": down, "kind": "down",
-                              "need": dv - down})
+        for days, up, label in EXTREMES:
+            dv = sum(d for _, d in series[-days:]) if len(series) >= days else None
+            if dv is not None and dv >= up - room:
+                rules.append({"rule": "dev", "label": label, "dev": dv, "threshold": up, "need": up - dv})
+        th = _abnormal_threshold(code)
+        if abnormal is not None:                          # 官方口径：龙虎榜里最近 10 个交易日的上涨异常波动
+            recent = [d for d, _ in series[-10:]]
+            trig = [d for d in (abnormal.get(code6) or {}).get("dates", []) if d in recent]
+            win = [v for d, v in series if trig and d > trig[-1]][-2:]
+        else:
+            trig, win = _abnormal_count(series, th)
+        if len(trig) >= 2:
+            need = 0.0 if len(trig) >= 3 else th - sum(win)
+            rules.append({"rule": "triple", "label": "10 日 3 次异动", "dev": float(len(trig)),
+                          "threshold": 3.0, "need": need, "dates": trig, "window": sum(win), "th": th})
         if not rules:
             return None
         rules.sort(key=lambda r: r["need"])
-        return {"code": code, "name": name or code[2:], "today": pct, "dev10": devs.get(10),
-                "dev30": devs.get(30), "rules": rules, "over": rules[0]["need"] <= 0}
+        dv10 = sum(d for _, d in series[-10:]) if len(series) >= 10 else None
+        dv30 = sum(d for _, d in series[-30:]) if len(series) >= 30 else None
+        return {"code": code, "name": name or code[2:], "today": pct, "dev10": dv10, "dev30": dv30,
+                "abnormal": trig, "limit": lim, "rules": rules, "over": rules[0]["need"] <= 0}
 
-    out = [x for x in pmap(one, cand, workers=6) if x]
+    out = [x for x in pmap(one, cand, workers=8) if x]
     out.sort(key=lambda r: r["rules"][0]["need"])
     return out
 

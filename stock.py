@@ -64,21 +64,27 @@ desktop-pet 的 config.json 里：
     watch_stock_volume_ratio 3.0   量比到这么多就提醒（每天每只一次）
     watch_stock_seconds  300       买卖点、「严重异动预警」的候选多久重算一次
 
-    严重异动预警（全市场；盘面看 + 提醒）：
+    严重异动预警（全市场，只看上涨；盘面看 + 提醒）：
+        10 日偏离累计 +100%、30 日 +200%、10 日内 3 次上涨异常波动（3 日偏离 +20%，创业板科创板 +30%）
     watch_extremes       true      要不要盯
-    watch_extreme_margin 10        离标准还差几个百分点算「今天可能触发」（默认 10）
-    watch_extreme_prefilter 60     全市场逐个拉日 K 太慢，先按 60 日涨跌幅筛候选（默认 60 个百分点）
-    watch_extreme_cap    80        每轮最多精算几只候选
+    watch_extreme_margin （涨停幅度） 离 10 / 30 日标准还差几个百分点算「今天可能触发」；默认用这只票的单日涨停幅度
+    watch_extreme_prefilter 60     候选池：60 日涨幅到这么多的票进池（东财有这一列时）；当天涨 7% 以上的也进池，
+                                   池子存在 data/stock_extreme_pool.json，留 45 天，东财断了也不会漏
+    watch_extreme_cap    150       每轮最多精算几只候选
     watch_extreme_max_alerts 3     每轮最多冒几条提醒
 
-    自选股买卖点（K 线周期跟着自选分级走；同一个信号每天只报一次）：
-    watch_signals        true      要不要算买卖点
+    自选股买卖点 = 自定策略（strategies/*.py，写法见 _strategy.py 开头；同一个信号每天只报一次）：
+    watch_signals        true      要不要跑盯自选的策略
     watch_signal_at      "14:50"   日 K / 周 K 几点算（工作日；周 K 只在周五）
     watch_signal_periods {"daily": "30m", "weekly": "day", "monthly": "week"}
+                                   PERIOD = "tier" 的策略按自选分级选 K 线：
                                    日标的用 30 分 K（每 30 分钟算一次，14:50 最后一次）
                                    周标的用日 K（每天 watch_signal_at）
                                    月标的用周 K（每周五 watch_signal_at）
-                                   信号：MA5/MA20 金叉死叉、MACD 金叉死叉、RSI 超买超卖、20 日线、KDJ J 值
+    strategy_dirs        []        自己写的策略放哪些目录（内置的在扩展的 strategies/ 里）
+    strategies           {}        开关某条策略：{"rsi": false}
+                                   内置：均线金叉死叉、20 日线、MACD 金叉死叉、RSI 超买超卖、KDJ J 值（盯自选），
+                                   20 日新高突破（全市场选股示例，在「选股」菜单里）
     watch_concepts       false     概念板块要不要一起盯（默认只看行业）
     watch_quiet_minutes  10        同一个对象多久内不重复提醒
     watch_volume_levels  [20,40,60] 两市成交额比昨天同一时刻多这么多百分比时报（每档每天一次）
@@ -123,6 +129,7 @@ import _fin as fin                                         # noqa: E402
 import _lookup as lookup                                   # noqa: E402
 import _news as news                                       # noqa: E402
 import _shares as shares                                   # noqa: E402
+import _strategy as strategy                               # noqa: E402
 import _views as views                                     # noqa: E402
 import _watch as watch                                     # noqa: E402
 from _common import NAME, load_state                       # noqa: E402
@@ -133,7 +140,7 @@ ICONS = {"volume_breakout": "breakout", "capital_heat": "flow", "momentum_qualit
          "dual_low": "dl", "quality_value": "value", "low_volatility_quality": "lowvol",
          "blue_chip_income": "chip"}
 
-_s = {"watch": None, "news": None, "shares": None}        # 打开 enabled 以后才建（config 改了会热加载）
+_s = {"watch": None, "news": None, "shares": None, "market": None}   # 打开 enabled 以后才建（config 改了会热加载）
 
 
 def setup(pet):
@@ -152,6 +159,8 @@ def _parts(pet):
         _s["shares"] = shares.ShareTracker(
             pet, data_path("stock_etf_shares.json"), lambda p: load_json(p, {}), save_json,
             lambda title, md, bubble: dsa.store_report(pet, {"title": title, "content": md}, bubble))
+        _s["market"] = strategy.MarketRunner(
+            pet, lambda title, md, bubble: dsa.store_report(pet, {"title": title, "content": md}, bubble))
     return _s
 
 
@@ -172,6 +181,7 @@ def poll(pet, now):
     p["watch"].tick(now)
     p["news"].tick(now)
     p["shares"].tick(now)
+    p["market"].tick(c, strategy.load(c, pet.log), p["watch"].quote_today())
     fin.check(pet, now)
     t = datetime.now()
     today = t.strftime("%Y-%m-%d")
@@ -208,6 +218,17 @@ def _toggle_watch(pet):
         w.next = 0                                   # 盘中的话马上看一眼
 
 
+def _screen_entries(pet, p):
+    """「选股」子菜单：自定策略里能全市场跑的（strategies/*.py，SCOPE 含 market）在前，DSA 自带的在后。"""
+    c = pet.ext_cfg(NAME)
+    mine = [{"label": strategy.label(m), "tip": strategy.tip(m), "icon": "screen",
+             "cb": lambda m=m: p["market"].run(m, c.get("proxy") or "")}
+            for m in strategy.load(c, pet.log) if "market" in strategy.scopes(m)]
+    return mine + [{"label": label, "tip": name[:4], "icon": ICONS.get(s),
+                    "cb": lambda s=s: dsa.run_screen(pet, s)}
+                   for s, (label, name) in dsa.STRATEGIES.items()]
+
+
 def menu_items(pet):
     if not pet.ext_cfg(NAME).get("enabled"):
         return []
@@ -216,10 +237,9 @@ def menu_items(pet):
     return [{"label": "股票", "icon": "stock", "tip": tip, "sub": True, "cb": lambda: [
         {"label": "报告", "icon": "report", "tip": "分析报告", "cb": lambda: views.open_report(pet)},
         {"label": "自选", "icon": "search", "tip": "自选股", "cb": lambda: lookup.open_lookup(pet)},
-        {"label": "选股", "icon": "screen", "tip": "选股中" if dsa.screening() else "策略选股", "sub": True,
-         "cb": lambda: [{"label": label, "tip": name[:4], "icon": ICONS.get(s),
-                         "cb": lambda s=s: dsa.run_screen(pet, s)}
-                        for s, (label, name) in dsa.STRATEGIES.items()]},
+        {"label": "选股", "icon": "screen", "sub": True,
+         "tip": "选股中" if dsa.screening() or p["market"].running else "策略选股",
+         "cb": lambda: _screen_entries(pet, p)},
         {"label": "财报", "icon": "report", "tip": "财务报表", "cb": lambda: views.open_financials(pet)},
         {"label": "盯盘", "icon": "trend", "tip": p["watch"].status()[:4], "cb": lambda: _toggle_watch(pet)},
         {"label": "盘面", "icon": "stock", "tip": "大盘板块", "cb": lambda: views.open_board(pet, p["watch"])},

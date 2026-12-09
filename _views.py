@@ -244,6 +244,7 @@ def _render_board(pet, w):
         tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
                  font=(FONT, 10), width=9, anchor="w").pack(side="left")
         tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 10), width=8, anchor="w").pack(side="left")
+    _render_mine(pet, left, w)
     _render_volume(left, w.volume)
     if w.boards:                                     # 左栏：领涨 / 领跌（太小的细分行业不列）
         min_amt = float(w.cfg.get("watch_sector_min_amount", 5e9))
@@ -264,28 +265,31 @@ def _render_board(pet, w):
 
 
 def _render_extremes(parent, rows):
-    """全市场里接近交易所「严重异常波动」标准的：10 日偏离 +100% / -50%，30 日 +200% / -70%。"""
-    _section(parent, "全市场严重异动预警（10/30 日偏离）")
+    """全市场严重异常波动（只看上涨）：接近 10 日 +100% / 30 日 +200% 的，和 10 日内已 2 次上涨异常波动的。"""
+    _section(parent, "全市场严重异动预警（上涨）")
     if not rows:
         tk.Label(parent, text="全市场没有接近严重异常波动标准的", bg=BG, fg=DETAIL_FG,
                  font=(FONT, 8)).pack(anchor="w")
         return
-    for e in rows[:5]:
+    for e in rows[:6]:
         r = e["rules"][0]
         row = tk.Frame(parent, bg=BG)
         row.pack(fill="x")
         tk.Label(row, text=(e.get("name") or "")[:6], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8,
                  anchor="w").pack(side="left")
-        tk.Label(row, text="%s %+.1f%%" % (r["label"], r["dev"]), bg=BG,
-                 fg=UP_FG if r["kind"] == "up" else DOWN_FG,
-                 font=(FONT, 9, "bold"), width=12, anchor="w").pack(side="left")
+        if r["rule"] == "triple":
+            label = "已 %d 次异动" % int(r["dev"])
+        else:
+            label = "%s %+.1f%%" % (r["label"], r["dev"])
+        tk.Label(row, text=label, bg=BG, fg=UP_FG, font=(FONT, 9, "bold"), width=12,
+                 anchor="w").pack(side="left")
         if r["need"] > 0:
-            text = "再%s %.1f%%" % ("涨" if r["kind"] == "up" else "跌", r["need"])
-            fg = DETAIL_FG
+            text, fg = "差 %.1f%%" % r["need"], DETAIL_FG
         else:
             text, fg = "已触发", TITLE_FG
         tk.Label(row, text=text, bg=BG, fg=fg, font=(FONT, 8)).pack(side="left")
-    tk.Label(parent, text="交易所口径：10 日累计偏离 +100% / -50%、30 日 +200% / -70% 为严重异常波动",
+    tk.Label(parent, text="交易所口径：10 日偏离累计 +100%、30 日 +200%、10 日内 3 次上涨异常波动"
+                          "（3 日偏离 +20%，创业板科创板 +30%）为严重异常波动",
              bg=BG, fg=DETAIL_FG, font=(FONT, 7), wraplength=BOARD_R - 10,
              justify="left").pack(anchor="w")
 
@@ -329,6 +333,43 @@ def _render_market(parent, m):
 
 def _section(box, title):
     tk.Label(box, text=title, bg=BG, fg=TITLE_FG, font=(FONT, 9, "bold")).pack(anchor="w", pady=(8, 0))
+
+
+def _render_mine(pet, parent, w):
+    """自选股的涨跌：名称、现价、涨跌幅、分级（日 / 周 / 月）。× 移出自选，「管理」打开自选窗口加股票、调分级。"""
+    codes = dsa.watchlist(pet.ext_cfg(NAME))
+    head = tk.Frame(parent, bg=BG)
+    head.pack(fill="x", pady=(8, 0))
+    tk.Label(head, text="自选", bg=BG, fg=TITLE_FG, font=(FONT, 9, "bold")).pack(side="left")
+    manage = tk.Label(head, text="管理", bg=BG, fg=LINK_FG, font=(FONT, 8), cursor="hand2")
+    manage.pack(side="left", padx=(8, 0))
+    manage.bind("<Button-1>", lambda e: lookup.open_lookup(pet))
+    if not codes:
+        tk.Label(parent, text="还没有自选，点「管理」加", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
+        return
+    tiers = lookup.tiers()
+    for code in codes:
+        q = w.stocks.get(market.a_share(code) or "") or {}
+        name = q.get("name") or lookup.name_of(pet.ext_cfg(NAME), code) or code
+        pct, price = q.get("pct"), q.get("price")
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x")
+        color = UP_FG if (pct or 0) > 0 else DOWN_FG if (pct or 0) < 0 else MSG_FG
+        tk.Label(row, text=name[:6], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8, anchor="w").pack(side="left")
+        tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
+                 font=(FONT, 9), width=8, anchor="w").pack(side="left")
+        tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 9), width=8, anchor="w").pack(side="left")
+        tk.Label(row, text=lookup.TIER_NAME[tiers.get(code.lower(), "daily")][1:], bg=BG, fg=DETAIL_FG,
+                 font=(FONT, 8), width=2, anchor="w").pack(side="left")
+        x = tk.Label(row, text="×", bg=BG, fg=DETAIL_FG, font=(FONT, 9), cursor="hand2")
+        x.pack(side="left", padx=(6, 0))
+        x.bind("<Button-1>", lambda e, code=code: _remove_mine(pet, w, code))
+
+
+def _remove_mine(pet, w, code):
+    lookup.toggle(pet, code, False)
+    w.stocks.pop(market.a_share(code) or "", None)
+    _render_board(pet, w)
 
 
 def _render_volume(box, v):

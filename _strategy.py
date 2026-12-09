@@ -1,0 +1,334 @@
+# -*- coding: utf-8 -*-
+"""自定股票策略：一个策略一个 .py，同一套写法既能盯自选（盘中定时）、也能全市场选股（出报告）。
+
+策略放在哪：扩展自己的 strategies/ 目录（内置的几条），以及 config 的 stock.strategy_dirs 里的目录
+（自己写的放这里，升级扩展不会被覆盖）。文件名以 _ 开头的不加载。改了文件下一次运行自动重新加载，不用重启。
+
+一个策略长这样（strategies/rsi.py）：
+
+    NAME = "rsi"                    # 唯一的名字；config 的 stock.strategies 里按它开关：{"rsi": false}
+    TITLE = "RSI 超买超卖"           # 提醒、报告里显示的名字
+    SCOPE = "watch"                 # watch：盯自选；market：全市场选股；两个都要写 ("watch", "market")
+    PERIOD = "tier"                 # K 线：30m / day / week；tier = 跟着自选分级（日标的 30m、周标的 day、月标的 week）
+
+    def check(s):                   # s 是一只股票（见下面的 Stock），返回 None / s.buy(..) / s.sell(..) / s.info(..) / 列表
+        r = s.rsi(14)
+        if r is not None and r < 30:
+            return s.buy("RSI 超卖 %.0f" % r)
+
+全市场选股（SCOPE 含 market）还可以写：
+    def prefilter(row):             # 先用全市场快照粗筛，只有通过的才拉 K 线精算（5000 多只逐个拉太慢）
+        return row["pct"] >= 5       # row: code（六位）、name、pct（今日涨跌幅）、change60（60 日涨跌幅，可能 None）、price
+    LABEL = "强势"                   # 「选股」菜单泡泡上的字（2~3 个字），默认取 TITLE 前两个字
+    TIP = "强势选股"                 # 悬停说明（最多 4 个字），默认取 TITLE 前四个字
+    SCHEDULE = "15:10"              # 可选：每个交易日这个点之后自动跑一次（不写就只在菜单里手动跑）
+    MAX_CHECK = 200                 # 可选：最多精算几只（默认 200）
+
+什么时候跑（盯自选）：按 K 线周期——30m 每半小时（10:00 … 14:30，14:50 再来一次）、day 每天 14:50、
+week 每周五 14:50（时间见 config 的 watch_signal_at）。同一个信号每天只提醒一次。
+"""
+
+import glob
+import importlib.util
+import os
+import sys
+import time
+import traceback
+
+from deskpet import net
+
+import _indicators as ind
+import _market as market
+from _common import pmap
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUILTIN_DIR = os.path.join(HERE, "strategies")
+PERIODS = ("30m", "day", "week")
+MARKET_DEFAULT = 300               # 全市场策略没写 prefilter 时：按今日涨幅取前这么多只
+MAX_CHECK = 200
+
+_loaded = {}                       # 路径 -> (mtime, 模块)
+
+
+# ---------------------------------------------------------------------- 加载
+def strategy_dirs(cfg):
+    return [BUILTIN_DIR] + [d for d in (cfg.get("strategy_dirs") or []) if d]
+
+
+def load(cfg, log=None):
+    """所有启用的策略模块（按文件名排）。改过的文件重新加载；出错的记日志跳过。"""
+    mods, seen = [], set()
+    for d in strategy_dirs(cfg):
+        for path in sorted(glob.glob(os.path.join(d, "*.py"))):
+            if os.path.basename(path).startswith("_"):
+                continue
+            try:
+                mtime = os.path.getmtime(path)
+                hit = _loaded.get(path)
+                if hit and hit[0] == mtime:
+                    mod = hit[1]
+                else:
+                    name = "deskpet_stock_strategy_" + os.path.splitext(os.path.basename(path))[0]
+                    spec = importlib.util.spec_from_file_location(name, path)
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = mod
+                    spec.loader.exec_module(mod)
+                    _loaded[path] = (mtime, mod)
+            except Exception:                                      # noqa: BLE001
+                if log:
+                    log("策略加载失败 %s:\n%s" % (path, traceback.format_exc()))
+                continue
+            name = getattr(mod, "NAME", None)
+            if not name or not callable(getattr(mod, "check", None)) or name in seen:
+                continue
+            seen.add(name)
+            if (cfg.get("strategies") or {}).get(name, getattr(mod, "ENABLED", True)):
+                mods.append(mod)
+    return mods
+
+
+def scopes(mod):
+    s = getattr(mod, "SCOPE", "watch")
+    return (s,) if isinstance(s, str) else tuple(s)
+
+
+def title(mod):
+    return getattr(mod, "TITLE", mod.NAME)
+
+
+def label(mod):
+    return getattr(mod, "LABEL", None) or title(mod)[:2]
+
+
+def tip(mod):
+    return getattr(mod, "TIP", None) or title(mod)[:4]
+
+
+# ---------------------------------------------------------------------- 给策略的一只股票
+class Stock:
+    """check(s) 拿到的东西。
+
+    行情：s.code（sh600000）、s.code6（600000）、s.name、s.price、s.pct（今日涨跌幅 %）、s.period（这次用的 K 线）
+    K 线：s.bars [(时间, 收盘, 最高, 最低)]，旧的在前，最后一根是正在走的（用实时价更新过）
+          s.closes / s.highs / s.lows
+    指标：s.ma(n) / s.ema(n) 最后一个值；s.ma_series(n) / s.ema_series(n) 整个序列
+          s.macd() -> (DIF, DEA, 柱) 三个序列；s.rsi(n=14)；s.kdj(n=9) -> (K, D, J)
+          s.highest(n) / s.lowest(n)：最近 n 根（不含最后一根）的最高 / 最低价
+          s.cross_up(a, b) / s.cross_down(a, b)：a 在最后一根上穿 / 下穿 b（序列或数）
+    结果：s.buy(文字) / s.sell(文字) / s.info(文字)
+    """
+
+    def __init__(self, code, name, price, pct, period, bars, row=None):
+        self.code, self.code6, self.name = code, code[2:], name
+        self.price, self.pct, self.period, self.bars = price, pct, period, bars
+        self.row = row or {}
+        self.closes = [b[1] for b in bars]
+        self.highs = [b[2] for b in bars]
+        self.lows = [b[3] for b in bars]
+
+    # 指标
+    def ma_series(self, n):
+        return ind.ma(self.closes, n)
+
+    def ema_series(self, n):
+        return ind.ema(self.closes, n)
+
+    def ma(self, n):
+        return self.ma_series(n)[-1] if len(self.closes) >= n else None
+
+    def ema(self, n):
+        return self.ema_series(n)[-1] if self.closes else None
+
+    def macd(self, fast=12, slow=26, signal=9):
+        return ind.macd(self.closes, fast, slow, signal)
+
+    def rsi(self, n=14):
+        return ind.rsi(self.closes, n)
+
+    def kdj(self, n=9):
+        return ind.kdj(self.closes, self.highs, self.lows, n) if len(self.closes) >= n else None
+
+    def highest(self, n):
+        return max(self.highs[-n - 1:-1]) if len(self.highs) > n else None
+
+    def lowest(self, n):
+        return min(self.lows[-n - 1:-1]) if len(self.lows) > n else None
+
+    cross_up = staticmethod(ind.cross_up)
+    cross_down = staticmethod(ind.cross_down)
+
+    # 结果
+    def buy(self, text):
+        return {"kind": "buy", "text": text}
+
+    def sell(self, text):
+        return {"kind": "sell", "text": text}
+
+    def info(self, text):
+        return {"kind": "info", "text": text}
+
+
+def _results(got):
+    if not got:
+        return []
+    if isinstance(got, dict):
+        got = [got]
+    return [g for g in got if isinstance(g, dict) and g.get("text")]
+
+
+def _call(mod, s, log):
+    try:
+        return _results(mod.check(s))
+    except Exception:                                              # noqa: BLE001
+        if log:
+            log("策略 %s 出错（%s）:\n%s" % (mod.NAME, s.code, traceback.format_exc()))
+        return []
+
+
+# ---------------------------------------------------------------------- 盯自选
+def run_watch(proxy, codes, quotes, due, cfg, log=None):
+    """盯自选：due 是这会儿到点的 K 线周期（{"30m", "day", ...}）。
+    -> [{code, name, period, buy, sell, info}]，只返回有信号的。"""
+    mods = [m for m in load(cfg, log) if "watch" in scopes(m)]
+    if not mods or not due:
+        return []
+    today = time.strftime("%Y%m%d")
+    periods = cfg.get("watch_signal_periods")
+    out = []
+    for c in codes:
+        code = market.a_share(c)
+        if not code or code.startswith("bj"):
+            continue
+        q = quotes.get(code) or {}
+        tier_period, _ = market.signal_period_for(code, periods)
+        bars_by = {}
+        found = {}
+        for mod in mods:
+            p = getattr(mod, "PERIOD", "tier")
+            p = tier_period if p == "tier" else p
+            if p not in due or p not in PERIODS:
+                continue
+            if p not in bars_by:
+                try:
+                    bars = market._bars(proxy, code, p, n=90 if p == "30m" else 70)
+                    bars_by[p] = market._update_live_bar(bars, p, today, q.get("price"), q.get("high"), q.get("low"))
+                except net.ERRORS:
+                    bars_by[p] = None
+            if not bars_by[p]:
+                continue
+            s = Stock(code, q.get("name") or code[2:], q.get("price"), q.get("pct"), p, bars_by[p])
+            for r in _call(mod, s, log):
+                found.setdefault(p, {"buy": [], "sell": [], "info": []})[r["kind"]].append(r["text"])
+        for p, sig in found.items():
+            out.append(dict(sig, code=code, name=q.get("name") or code[2:], period=p))
+    return out
+
+
+# ---------------------------------------------------------------------- 全市场选股
+def run_market(proxy, mod, log=None):
+    """全市场跑一个策略 -> {"title", "total", "checked", "hits": [{code, name, price, pct, signals}]}。"""
+    rows = market.fetch_market_rows(proxy)
+    allrows = [{"code": c, "name": n, "pct": p if isinstance(p, (int, float)) else None,
+                "change60": m60 if isinstance(m60, (int, float)) else None,
+                "price": px if isinstance(px, (int, float)) else None}
+               for c, n, p, m60, px in rows if market._code6(c)]
+    pre = getattr(mod, "prefilter", None)
+    if pre:
+        cand = []
+        for r in allrows:
+            try:
+                if pre(r):
+                    cand.append(r)
+            except Exception:                                      # noqa: BLE001
+                continue
+    else:
+        cand = sorted((r for r in allrows if r["pct"] is not None), key=lambda r: -r["pct"])[:MARKET_DEFAULT]
+    cand.sort(key=lambda r: -(r["pct"] if r["pct"] is not None else -999))   # 精算名额先给今天涨得多的
+    cand = cand[:int(getattr(mod, "MAX_CHECK", MAX_CHECK))]
+    period = getattr(mod, "PERIOD", "day")
+    period = period if period in PERIODS else "day"
+    today = time.strftime("%Y%m%d")
+
+    def one(r):
+        code = market._code6(r["code"])
+        try:
+            bars = market._bars(proxy, code, period, n=90 if period == "30m" else 70)
+        except net.ERRORS:
+            return None
+        price = r["price"]
+        if price is None and r["pct"] is not None:
+            prev = [b for b in bars if b[0][:8] < today]
+            price = prev[-1][1] * (1 + r["pct"] / 100.0) if prev else None
+        bars = market._update_live_bar(bars, period, today, price, None, None)
+        got = _call(mod, Stock(code, r["name"], price, r["pct"], period, bars, r), log)
+        if not got:
+            return None
+        return {"code": code, "name": r["name"], "price": price, "pct": r["pct"], "signals": got}
+
+    hits = [h for h in pmap(one, cand, workers=8) if h]
+    hits.sort(key=lambda h: -(h["pct"] or 0))
+    return {"title": title(mod), "total": len(allrows), "checked": len(cand), "hits": hits,
+            "period": period}
+
+
+def market_report(res):
+    """全市场选股结果 -> (标题, markdown, 气泡文字)。"""
+    now = time.strftime("%Y-%m-%d %H:%M")
+    head = "🔎 %s 选股 · %s" % (now, res["title"])
+    md = ["# " + head, "",
+          "> 全市场 %d 只 → 初筛 %d 只 → 入选 %d 只（%s）" % (
+              res["total"], res["checked"], len(res["hits"]), market.PERIOD_NAME.get(res["period"], "")),
+          "> 自定策略算出来的技术信号，只是参考，不是投资建议。", ""]
+    if res["hits"]:
+        md += ["| 代码 | 名称 | 现价 | 涨跌 | 信号 |", "|---|---|---|---|---|"]
+        for h in res["hits"]:
+            md.append("| %s | %s | %s | %s | %s |" % (
+                h["code"][2:], h["name"], "%.2f" % h["price"] if h["price"] else "-",
+                "%+.2f%%" % h["pct"] if h["pct"] is not None else "-",
+                "；".join(("买 " if s["kind"] == "buy" else "卖 " if s["kind"] == "sell" else "") + s["text"]
+                         for s in h["signals"])))
+    else:
+        md.append("今天没有符合条件的。")
+    bubble = "选股「%s」：入选 %d 只" % (res["title"], len(res["hits"]))
+    if res["hits"]:
+        bubble += "\n" + "、".join(h["name"] for h in res["hits"][:4]) + ("…" if len(res["hits"]) > 4 else "")
+    return head, "\n".join(md), bubble + "\n点我看报告"
+
+
+class MarketRunner:
+    """全市场策略：菜单里手动跑，或者写了 SCHEDULE 的每个交易日到点自动跑一次。一次只跑一个。"""
+
+    def __init__(self, pet, report):
+        self.pet, self.report = pet, report        # report(标题, markdown, 气泡)
+        self.running = None                        # 正在跑的策略名
+        self.done_day = {}                         # 策略名 -> 今天自动跑过没有
+
+    def run(self, mod, proxy, said=True):
+        if self.running:
+            self.pet.say("「%s」还在跑，等它跑完～" % self.running, 3, fun=True)
+            return
+        self.running = title(mod)
+        if said:
+            self.pet.say("好，全市场找找「%s」～" % self.running, 3, fun=True)
+        self.pet.log("选股：跑自定策略 %s" % mod.NAME)
+
+        def done(res, exc):
+            self.running = None
+            if exc is not None:
+                self.pet.log("选股：%s 失败 %s" % (mod.NAME, exc))
+                self.pet.say("选股没跑成…（%s）" % str(exc)[:40], 5)
+                return
+            self.report(*market_report(res))
+        self.pet.run_bg(lambda: run_market(proxy, mod, self.pet.log), done)
+
+    def tick(self, cfg, mods, quote_today):
+        """poll 里调：写了 SCHEDULE 的，交易日到点跑一次。"""
+        if not quote_today or self.running:
+            return
+        today, hm = time.strftime("%Y-%m-%d"), time.strftime("%H:%M")
+        for mod in mods:
+            at = getattr(mod, "SCHEDULE", None)
+            if "market" in scopes(mod) and at and hm >= at and self.done_day.get(mod.NAME) != today:
+                self.done_day[mod.NAME] = today
+                self.run(mod, cfg.get("proxy") or "", said=False)
+                return
