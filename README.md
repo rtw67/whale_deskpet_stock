@@ -101,7 +101,7 @@ def check(s):
 （`row` 有 `code`、`name`、`pct`、`change60`、`price`），通过的才拉 K 线跑 `check`；
 写了 `SCHEDULE = "15:10"` 的每个交易日到点自动跑一次。例子见 [`strategies/breakout20.py`](strategies/breakout20.py)。
 
-内置策略：均线金叉死叉、20 日线、MACD 金叉死叉、RSI 超买超卖、KDJ J 值（盯自选），
+内置策略：均线金叉死叉、20 均线（日 K 叫 20 日线、30 分 K 叫 MA20）、MACD 金叉死叉、RSI 超买超卖、KDJ J 值（盯自选），
 20 日新高突破（全市场选股示例）。
 
 ## 数据来源

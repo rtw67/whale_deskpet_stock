@@ -83,7 +83,7 @@ desktop-pet 的 config.json 里：
                                    月标的用周 K（每周五 watch_signal_at）
     strategy_dirs        []        自己写的策略放哪些目录（内置的在扩展的 strategies/ 里）
     strategies           {}        开关某条策略：{"rsi": false}
-                                   内置：均线金叉死叉、20 日线、MACD 金叉死叉、RSI 超买超卖、KDJ J 值（盯自选），
+                                   内置：均线金叉死叉、20 均线、MACD 金叉死叉、RSI 超买超卖、KDJ J 值（盯自选），
                                    20 日新高突破（全市场选股示例，在「选股」菜单里）
     watch_concepts       false     概念板块要不要一起盯（默认只看行业）
     watch_quiet_minutes  10        同一个对象多久内不重复提醒
