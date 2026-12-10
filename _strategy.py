@@ -250,13 +250,23 @@ def run_watch(proxy, codes, quotes, due, cfg, log=None):
 
 
 # ---------------------------------------------------------------------- 全市场选股
-def run_market(proxy, mod, log=None):
-    """全市场跑一个策略 -> {"title", "total", "checked", "hits": [{code, name, price, pct, signals}]}。"""
+def _universe_rows(proxy, scope):
+    """全市场快照里在选股范围内的那些 -> ([row...], 范围说明)。scope：A500 / 沪深300 / … / all。"""
     rows = market.fetch_market_rows(proxy)
     allrows = [{"code": c, "name": n, "pct": p if isinstance(p, (int, float)) else None,
                 "change60": m60 if isinstance(m60, (int, float)) else None,
                 "price": px if isinstance(px, (int, float)) else None}
                for c, n, p, m60, px in rows if market._code6(c)]
+    keep = market.universe(proxy, scope)
+    if keep is None:
+        return allrows, "全市场"
+    return [r for r in allrows if r["code"] in keep], scope
+
+
+def run_market(proxy, mod, log=None, scope="all"):
+    """在选股范围里跑一个策略 -> {"title", "scope", "total", "checked", "hits": [{code, name, price, pct, signals}]}。
+    策略自己写了 UNIVERSE 就用它的范围（比如 "all"），不然用 scope（config 的 screen_universe）。"""
+    allrows, scope_name = _universe_rows(proxy, getattr(mod, "UNIVERSE", None) or scope)
     pre = getattr(mod, "prefilter", None)
     if pre:
         cand = []
@@ -292,7 +302,7 @@ def run_market(proxy, mod, log=None):
 
     hits = [h for h in pmap(one, cand, workers=8) if h]
     hits.sort(key=lambda h: -(h["pct"] or 0))
-    return {"title": title(mod), "total": len(allrows), "checked": len(cand), "hits": hits,
+    return {"title": title(mod), "scope": scope_name, "total": len(allrows), "checked": len(cand), "hits": hits,
             "period": period}
 
 
@@ -301,8 +311,9 @@ def market_report(res):
     now = time.strftime("%Y-%m-%d %H:%M")
     head = "🔎 %s 选股 · %s" % (now, res["title"])
     md = ["# " + head, "",
-          "> 全市场 %d 只 → 初筛 %d 只 → 入选 %d 只（%s）" % (
-              res["total"], res["checked"], len(res["hits"]), market.PERIOD_NAME.get(res["period"], "")),
+          "> %s %d 只 → 初筛 %d 只 → 入选 %d 只（%s）" % (
+              res.get("scope") or "全市场", res["total"], res["checked"], len(res["hits"]),
+              market.PERIOD_NAME.get(res["period"], "")),
           "> 自定策略算出来的技术信号，只是参考，不是投资建议。", ""]
     if res["hits"]:
         md += ["| 代码 | 名称 | 现价 | 涨跌 | 信号 |", "|---|---|---|---|---|"]
@@ -320,8 +331,62 @@ def market_report(res):
     return head, "\n".join(md), bubble + "\n点我看报告"
 
 
+def run_daily_pick(proxy, mods, scope, log=None):
+    """「今日关注」：所有全市场策略在选股范围里各跑一遍，合成一张单子。
+    同一只票被几个策略选中就把权重加起来（买点加、卖点减），按合计分、再按选中它的策略数排。
+    -> {"scope", "total", "strategies": [标题...], "picks": [{code, name, price, pct, score, hits: [(策略, 信号)]}]}"""
+    picks, total, scope_name, titles = {}, 0, scope, []
+    for mod in mods:
+        try:
+            res = run_market(proxy, mod, log, scope)
+        except net.ERRORS as exc:
+            if log:
+                log("今日关注：%s 没跑成 %s" % (mod.NAME, exc))
+            continue
+        total, scope_name = res["total"], res["scope"]
+        titles.append(title(mod))
+        w = float(getattr(mod, "WEIGHT", 1))
+        for h in res["hits"]:
+            p = picks.setdefault(h["code"], {"code": h["code"], "name": h["name"], "price": h["price"],
+                                             "pct": h["pct"], "score": 0.0, "hits": []})
+            for sig in h["signals"]:
+                p["score"] += w if sig["kind"] == "buy" else -w if sig["kind"] == "sell" else 0
+                p["hits"].append((title(mod), sig))
+    out = sorted(picks.values(), key=lambda p: (-p["score"], -len(p["hits"]), -(p["pct"] or 0)))
+    return {"scope": scope_name, "total": total, "strategies": titles,
+            "picks": [p for p in out if p["score"] > 0]}
+
+
+def daily_pick_report(res, top=20):
+    """今日关注 -> (标题, markdown, 气泡文字)。"""
+    now = time.strftime("%Y-%m-%d %H:%M")
+    head = "⭐ %s 今日关注（%s）" % (now, res["scope"])
+    picks = res["picks"]
+    md = ["# " + head, "",
+          "> %s %d 只，跑了 %d 个策略（%s），入选 %d 只；被几个策略同时选中的排前面。" % (
+              res["scope"], res["total"], len(res["strategies"]), "、".join(res["strategies"]) or "无", len(picks)),
+          "> 自定策略算出来的技术信号，只是参考，不是投资建议。", ""]
+    if picks:
+        md += ["| 代码 | 名称 | 现价 | 涨跌 | 合计分 | 信号 |", "|---|---|---|---|---|---|"]
+        for p in picks[:top]:
+            md.append("| %s | %s | %s | %s | %+g | %s |" % (
+                p["code"][2:], p["name"], "%.2f" % p["price"] if p["price"] else "-",
+                "%+.2f%%" % p["pct"] if p["pct"] is not None else "-", p["score"],
+                "；".join("%s：%s" % (t, s["text"]) for t, s in p["hits"])))
+        if len(picks) > top:
+            md += ["", "…还有 %d 只分数低一些的没列出来。" % (len(picks) - top)]
+    else:
+        md.append("今天没有值得关注的。")
+    bubble = "今日关注（%s）：%d 只" % (res["scope"], len(picks))
+    if picks:
+        bubble += "\n" + "、".join("%s %+g" % (p["name"], p["score"]) for p in picks[:5]) + \
+            ("…" if len(picks) > 5 else "")
+    return head, "\n".join(md), bubble + "\n点我看报告"
+
+
 class MarketRunner:
-    """全市场策略：菜单里手动跑，或者写了 SCHEDULE 的每个交易日到点自动跑一次。一次只跑一个。"""
+    """全市场策略：菜单里手动跑；写了 SCHEDULE 的每个交易日到点自动跑一次；
+    每天 screen_at（默认 14:40）把所有全市场策略合成一张「今日关注」。一次只跑一个。"""
 
     def __init__(self, pet, report):
         self.pet, self.report = pet, report        # report(标题, markdown, 气泡)
@@ -344,13 +409,42 @@ class MarketRunner:
                 self.pet.say("选股没跑成…（%s）" % str(exc)[:40], 5)
                 return
             self.report(*market_report(res))
-        self.pet.run_bg(lambda: run_market(proxy, mod, self.pet.log), done)
+        scope = self.pet.ext_cfg("stock").get("screen_universe", "all")
+        self.pet.run_bg(lambda: run_market(proxy, mod, self.pet.log, scope), done)
+
+    def run_daily(self, cfg, mods, said=True):
+        """今日关注：所有全市场策略合成一张单子。"""
+        if self.running:
+            if said:
+                self.pet.say("「%s」还在跑，等它跑完～" % self.running, 3, fun=True)
+            return
+        mods = [m for m in mods if "market" in scopes(m)]
+        if not mods:
+            return
+        self.running = "今日关注"
+        scope = cfg.get("screen_universe", "all")
+        if said:
+            self.pet.say("好，%s里找找今天值得关注的～" % ("全市场" if scope == "all" else scope), 3, fun=True)
+        self.pet.log("选股：今日关注（%s，%d 个策略）" % (scope, len(mods)))
+
+        def done(res, exc):
+            self.running = None
+            if exc is not None:
+                self.pet.log("选股：今日关注失败 %s" % exc)
+                return
+            self.report(*daily_pick_report(res))
+        self.pet.run_bg(lambda: run_daily_pick(cfg.get("proxy") or "", mods, scope, self.pet.log), done)
 
     def tick(self, cfg, mods, quote_today):
-        """poll 里调：写了 SCHEDULE 的，交易日到点跑一次。"""
+        """poll 里调：交易日 screen_at 跑今日关注；写了 SCHEDULE 的策略到点各跑一次。"""
         if not quote_today or self.running:
             return
         today, hm = time.strftime("%Y-%m-%d"), time.strftime("%H:%M")
+        at = cfg.get("screen_at", "14:40")
+        if at and hm >= at and self.done_day.get("__daily__") != today:
+            self.done_day["__daily__"] = today
+            self.run_daily(cfg, mods, said=False)
+            return
         for mod in mods:
             at = getattr(mod, "SCHEDULE", None)
             if "market" in scopes(mod) and at and hm >= at and self.done_day.get(mod.NAME) != today:

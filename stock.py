@@ -85,6 +85,11 @@ desktop-pet 的 config.json 里：
     watch_signal_min_score 2       综合打分：同一只票各策略的买点加分、卖点减分（权重见策略的 WEIGHT，
                                    均线 / MACD 金叉死叉 2，20 均线、RSI、KDJ 1），合计 ≥2 才报买点、≤-2 才报卖点，
                                    中间的算观望不提醒——不会出现又买又卖
+    screen_universe      "all"     选股范围：A500 / 沪深300 / 中证500 / 中证800 / 中证1000 / 上证50 / 指数代码 / all。
+                                   自定的全市场策略和 DSA 的选股都只在这些成分股里选（不看小盘股就填 A500）；
+                                   成分股从中证指数官网拉，存在 data/stock_universe_<指数>.json，一周更新一次
+    screen_at            "14:40"   每个交易日这个点把所有全市场策略在选股范围里跑一遍，合成一张「今日关注」报告
+                                   （被几个策略同时选中的排前面），跑完冒气泡；空字符串 = 不自动跑
     strategy_dirs        []        自己写的策略放哪些目录（内置的在扩展的 strategies/ 里）
     strategies           {}        开关某条策略：{"rsi": false}
                                    内置：均线金叉死叉、20 均线、MACD 金叉死叉、RSI 超买超卖、KDJ J 值（盯自选），
@@ -223,12 +228,15 @@ def _toggle_watch(pet):
 
 
 def _screen_entries(pet, p):
-    """「选股」子菜单：自定策略里能全市场跑的（strategies/*.py，SCOPE 含 market）在前，DSA 自带的在后。"""
+    """「选股」子菜单：「关注」（所有全市场策略合成今日关注）、自定策略里能全市场跑的
+    （strategies/*.py，SCOPE 含 market）、DSA 自带的。都只在 screen_universe 的范围里选。"""
     c = pet.ext_cfg(NAME)
+    mods = [m for m in strategy.load(c, pet.log) if "market" in strategy.scopes(m)]
+    daily = [{"label": "关注", "tip": "今日关注", "icon": "screen",
+              "cb": lambda: p["market"].run_daily(c, mods)}] if mods else []
     mine = [{"label": strategy.label(m), "tip": strategy.tip(m), "icon": "screen",
-             "cb": lambda m=m: p["market"].run(m, c.get("proxy") or "")}
-            for m in strategy.load(c, pet.log) if "market" in strategy.scopes(m)]
-    return mine + [{"label": label, "tip": name[:4], "icon": ICONS.get(s),
+             "cb": lambda m=m: p["market"].run(m, c.get("proxy") or "")} for m in mods]
+    return daily + mine + [{"label": label, "tip": name[:4], "icon": ICONS.get(s),
                     "cb": lambda s=s: dsa.run_screen(pet, s)}
                    for s, (label, name) in dsa.STRATEGIES.items()]
 

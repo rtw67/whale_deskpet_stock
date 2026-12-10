@@ -276,6 +276,11 @@ def run_screen(pet, strategy):
         # 大模型复核要给每只写逻辑、催化、风险，DSA 默认 2048 个 token 不够，写一半被截断就解析不出来
         "LLM_MAX_TOKENS": str(int(c.get("screen_max_tokens", 8000))),
     }
+    scope = c.get("screen_universe", "all")
+    path = _universe_file(c, scope)
+    if path:                                       # 只在指数成分股里选（screen_runner 包一层 DSA 的过滤）
+        env["DSA_SCREEN_UNIVERSE"] = path
+        label = "%s · %s" % (label, scope)
     args = [_python(c), RUNNER, c.get("dsa_dir") or "", strategy, str(int(c.get("screen_top", 8)))]
     if not c.get("screen_llm", True):
         args.append("--no-llm")
@@ -288,6 +293,18 @@ def run_screen(pet, strategy):
     _s["screen"] = job
     pet.log("股票：开始选股「%s」（pid %d）" % (label, job["proc"].pid))
     pet.say("好，找找「%s」的股票，要几分钟～" % label, 3, fun=True)
+
+
+def _universe_file(c, scope):
+    """选股范围的成分股名单文件路径（market.universe 存的那个）；全市场 / 拉不到 -> None。"""
+    import _market as market
+    if not scope or str(scope).lower() == "all":
+        return None
+    if market.universe(c.get("proxy") or "", scope) is None:
+        return None
+    index = market.UNIVERSES.get(scope, scope)
+    path = data_path("stock_universe_%s.json" % index)
+    return path if os.path.exists(path) else None
 
 
 def _check_screen(pet, now, timeout):

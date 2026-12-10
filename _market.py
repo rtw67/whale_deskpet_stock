@@ -19,12 +19,14 @@
 
 import json
 import re
+import struct
 import time
 import urllib.parse
 
 from deskpet import net
 from deskpet.util import data_path, load_json, save_json
 
+import _xls as xls
 from _common import Pause, pmap
 
 INDEXES = ["1.000001", "0.399001", "0.399006", "1.000688", "1.000300"]
@@ -306,6 +308,62 @@ def _tally(rows):
     return {"up": up, "down": down, "flat": flat, "limit_up": limit_up, "limit_down": limit_down,
             "buckets": [{"label": lab, "count": n, "kind": kind} for (lab, kind), n in zip(BUCKETS, counts)],
             "total": total, "at": time.time()}
+
+
+# ---------------------------------------------------------------------- 选股范围（指数成分股）
+UNIVERSES = {"A500": "000510", "沪深300": "000300", "中证500": "000905", "中证1000": "000852",
+             "中证800": "000906", "上证50": "000016"}
+UNIVERSE_DAYS = 7                                  # 成分股多久重新拉一次（指数半年调一次样，一周足够新）
+
+
+CSI_CONS = "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/cons/%scons.xls"
+
+
+def fetch_index_members(proxy, index_code):
+    """指数成分股 -> 六位代码集合。中证指数官网的成分股名单（.xls，用 _xls 读字符串表）；
+    拉不到再用新浪「最新成分」页（新浪的翻页会重复，凑不齐时宁可不用）。"""
+    try:
+        raw = net.get_bytes(CSI_CONS % index_code, proxy, headers={"Referer": "https://www.csindex.com.cn/"},
+                            timeout=25)
+        codes = {s for s in xls.xls_strings(raw) if re.fullmatch(r"\d{6}", s)} - {index_code}
+        if len(codes) >= 30:
+            return codes
+    except (net.ERRORS + (struct.error,)):
+        pass
+    out = set()
+    for page in range(1, 60):
+        url = ("https://vip.stock.finance.sina.com.cn/corp/view/vII_NewestComponent.php?page=%d&indexid=%s"
+               % (page, index_code))
+        text = net.get_bytes(url, proxy, headers=SINA_REF, timeout=20).decode("gb18030", "replace")
+        codes = re.findall(r'<td><div align="center">(\d{6})</div></td>', text)
+        if not codes or set(codes) <= out:
+            break
+        out |= set(codes)
+    if not out:
+        raise OSError("拉不到 %s 的成分股" % index_code)
+    return out
+
+
+def universe(proxy, name):
+    """选股范围 -> 六位代码集合；"all" / 空 / 不认识的名字 -> None（全市场）。
+    名字可以是 UNIVERSES 里的（A500、沪深300…），也可以直接写指数代码（000510）。
+    成分股存在 data/stock_universe_<指数>.json，UNIVERSE_DAYS 天拉一次；拉不到就用上次存的。"""
+    if not name or str(name).lower() == "all":
+        return None
+    index = UNIVERSES.get(name) or (name if str(name).isdigit() and len(str(name)) == 6 else None)
+    if not index:
+        return None
+    path = data_path("stock_universe_%s.json" % index)
+    hit = load_json(path, {}) or {}
+    fresh = hit.get("at", 0) > time.time() - UNIVERSE_DAYS * 86400
+    if hit.get("codes") and fresh:
+        return set(hit["codes"])
+    try:
+        codes = fetch_index_members(proxy, index)
+        save_json(path, {"at": time.time(), "index": index, "codes": sorted(codes)})
+        return codes
+    except net.ERRORS:
+        return set(hit["codes"]) if hit.get("codes") else None
 
 
 # ---------------------------------------------------------------------- 自选股

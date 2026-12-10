@@ -6,6 +6,9 @@
 由股票扩展（stock.py）拉起：环境变量（模型、代理）它已经配好；这里只负责调 DSA 的选股服务。
 不改 DSA 的代码。
 
+环境变量 DSA_SCREEN_UNIVERSE 指向一个 JSON（{"codes": [六位代码...]}）时，只在这些股票里选：
+把 DSA 选股流水线里的「硬条件过滤」包一层，过滤完再只留名单里的（比如 A500，不看小盘股）。
+
 """
 
 import json
@@ -29,10 +32,33 @@ def main():
     from src.config import setup_env, get_config
     setup_env()
     from src.storage import DatabaseManager
+    _limit_universe(os.environ.get("DSA_SCREEN_UNIVERSE"))
     from src.services.screening_service import ScreeningService
     svc = ScreeningService(config=get_config(), db_manager=DatabaseManager.get_instance())
     out = svc.screen(strategy=strategy, market="cn", max_results=n)
     sys.stdout.write("\n" + json.dumps(out, ensure_ascii=False, default=str) + "\n")
+
+
+def _limit_universe(path):
+    """只在名单里的股票中选：包一层 pipeline 里用的 apply_hard_filters。"""
+    if not path or not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        keep = set(json.load(fh).get("codes") or [])
+    if not keep:
+        return
+    from src.services.screening import pipeline
+    original = pipeline.apply_hard_filters
+
+    def limited(df, filters):
+        out = original(df, filters)
+        col = next((c for c in ("code", "代码", "股票代码", "symbol", "SECURITY_CODE") if c in out.columns), None)
+        if col is None or out.empty:
+            return out
+        return out[out[col].astype(str).str[-6:].isin(keep)]
+
+    pipeline.apply_hard_filters = limited
+    sys.stderr.write("选股范围：只看名单里的 %d 只\n" % len(keep))
 
 
 if __name__ == "__main__":
