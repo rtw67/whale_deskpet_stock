@@ -82,6 +82,9 @@ desktop-pet 的 config.json 里：
                                    日标的用 30 分 K（每 30 分钟算一次，14:50 最后一次）
                                    周标的用日 K（每天 watch_signal_at）
                                    月标的用周 K（每周五 watch_signal_at）
+    watch_signal_min_score 2       综合打分：同一只票各策略的买点加分、卖点减分（权重见策略的 WEIGHT，
+                                   均线 / MACD 金叉死叉 2，20 均线、RSI、KDJ 1），合计 ≥2 才报买点、≤-2 才报卖点，
+                                   中间的算观望不提醒——不会出现又买又卖
     strategy_dirs        []        自己写的策略放哪些目录（内置的在扩展的 strategies/ 里）
     strategies           {}        开关某条策略：{"rsi": false}
                                    内置：均线金叉死叉、20 均线、MACD 金叉死叉、RSI 超买超卖、KDJ J 值（盯自选），

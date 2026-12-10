@@ -10,6 +10,8 @@
     TITLE = "RSI 超买超卖"           # 提醒、报告里显示的名字
     SCOPE = "watch"                 # watch：盯自选；market：全市场选股；两个都要写 ("watch", "market")
     PERIOD = "tier"                 # K 线：30m / day / week；tier = 跟着自选分级（日标的 30m、周标的 day、月标的 week）
+    WEIGHT = 1                      # 可选：盯自选时这条信号的分量（默认 1）。同一只票的买点加分、卖点减分，
+                                    # 合计到 ±watch_signal_min_score（默认 2）才提醒买 / 卖，不会又买又卖
 
     def check(s):                   # s 是一只股票（见下面的 Stock），返回 None / s.buy(..) / s.sell(..) / s.info(..) / 列表
         r = s.rsi(14)
@@ -186,9 +188,24 @@ def _call(mod, s, log):
 
 
 # ---------------------------------------------------------------------- 盯自选
+def combine(signals, min_score=2):
+    """同一只票、同一种 K 线上各个策略的信号合成一个结论，不出现「又买又卖」：
+    signals = [(kind, 文字, 权重)]；买点加权重、卖点减权重，合计 ≥ min_score 是买点、≤ -min_score 是卖点，
+    中间的算「观望」（指标打架，或者只有一个弱信号）不提醒。info 类的照常带上。
+    -> (结论 buy / sell / None, 合计分, 支持结论的那几条文字, info 文字)"""
+    score = sum(w if k == "buy" else -w for k, _, w in signals if k in ("buy", "sell"))
+    info = [t for k, t, _ in signals if k == "info"]
+    if score >= min_score:
+        return "buy", score, [t for k, t, _ in signals if k == "buy"], info
+    if score <= -min_score:
+        return "sell", score, [t for k, t, _ in signals if k == "sell"], info
+    return None, score, [], info
+
+
 def run_watch(proxy, codes, quotes, due, cfg, log=None):
     """盯自选：due 是这会儿到点的 K 线周期（{"30m", "day", ...}）。
-    -> [{code, name, period, buy, sell, info}]，只返回有信号的。"""
+    同一只票同一种 K 线上的信号先合成一个结论（见 combine），所以不会出现又买又卖。
+    -> [{code, name, period, buy, sell, info, score}]，只返回有结论（或 info）的。"""
     mods = [m for m in load(cfg, log) if "watch" in scopes(m)]
     if not mods or not due:
         return []
@@ -217,10 +234,18 @@ def run_watch(proxy, codes, quotes, due, cfg, log=None):
             if not bars_by[p]:
                 continue
             s = Stock(code, q.get("name") or code[2:], q.get("price"), q.get("pct"), p, bars_by[p])
+            weight = float(getattr(mod, "WEIGHT", 1))
             for r in _call(mod, s, log):
-                found.setdefault(p, {"buy": [], "sell": [], "info": []})[r["kind"]].append(r["text"])
+                found.setdefault(p, []).append((r["kind"], r["text"], weight))
         for p, sig in found.items():
-            out.append(dict(sig, code=code, name=q.get("name") or code[2:], period=p))
+            verdict, score, reasons, info = combine(sig, float(cfg.get("watch_signal_min_score", 2)))
+            if verdict is None and log and any(k != "info" for k, _, _ in sig):
+                log("自选买卖点：%s %s 观望（%s，合计 %+g）" % (
+                    q.get("name") or code, p, "、".join(t for _, t, _ in sig), score))
+            if verdict or info:
+                out.append({"code": code, "name": q.get("name") or code[2:], "period": p, "score": score,
+                            "buy": reasons if verdict == "buy" else [],
+                            "sell": reasons if verdict == "sell" else [], "info": info})
     return out
 
 

@@ -5,6 +5,7 @@ NAME = "kdj"
 TITLE = "KDJ J 值"
 SCOPE = "watch"
 PERIOD = "tier"
+WEIGHT = 1                        # 综合打分时的分量
 
 
 def check(s):

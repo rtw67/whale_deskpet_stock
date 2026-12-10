@@ -6,6 +6,7 @@ NAME = "ma20"
 TITLE = "20 均线"
 SCOPE = "watch"
 PERIOD = "tier"
+WEIGHT = 1                        # 综合打分时的分量
 LINE = {"day": "20 日线", "week": "20 周线"}            # 30 分 K 就叫 MA20（提醒里前面有「30 分 K：」）
 
 

@@ -354,7 +354,8 @@ def _m_index(pet, body, w, head, title):
 
 
 def _m_mine(pet, body, w, head, title):
-    """自选股的涨跌：名称、现价、涨跌幅、分级（日 / 周 / 月）。× 移出自选，「管理」打开自选窗口加股票、调分级。"""
+    """自选股的涨跌：名称、现价、涨跌幅、分级（日 / 周 / 月）。按住一行上下拖换顺序，× 移出自选，
+    「管理」打开自选窗口加股票、调分级。"""
     manage = tk.Label(head, text="管理", bg=BG, fg=LINK_FG, font=(FONT, 8), cursor="hand2")
     manage.pack(side="right")
     manage.bind("<Button-1>", lambda e: lookup.open_lookup(pet))
@@ -364,12 +365,14 @@ def _m_mine(pet, body, w, head, title):
         tk.Label(body, text="还没有自选，点「管理」加", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
         return
     tiers = lookup.tiers()
+    rows = []
     for code in codes:
         q = w.stocks.get(market.a_share(code) or "") or {}
         name = q.get("name") or lookup.name_of(c, code) or code
         pct, price = q.get("pct"), q.get("price")
-        row = tk.Frame(body, bg=BG)
+        row = tk.Frame(body, bg=BG, cursor="sb_v_double_arrow")
         row.pack(fill="x")
+        rows.append(row)
         color = UP_FG if (pct or 0) > 0 else DOWN_FG if (pct or 0) < 0 else MSG_FG
         tk.Label(row, text=name[:6], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8, anchor="w").pack(side="left")
         tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
@@ -380,6 +383,63 @@ def _m_mine(pet, body, w, head, title):
         x = tk.Label(row, text="×", bg=BG, fg=DETAIL_FG, font=(FONT, 9), cursor="hand2")
         x.pack(side="left", padx=(6, 0))
         x.bind("<Button-1>", lambda e, code=code: _remove_mine(pet, w, code))
+    _drag_rows(pet, w, rows, codes)
+
+
+DRAG_HOT = "#3a4766"
+
+
+def _drag_rows(pet, w, rows, codes):
+    """自选那几行能拖着换顺序：按住一行上下拖，松手放到高亮的位置。新顺序写回自选列表（DSA 的 STOCK_LIST）。"""
+    st = {}
+
+    def paint(i, bg):
+        rows[i].configure(bg=bg)
+        for x in rows[i].winfo_children():
+            if x.cget("text") != "×":
+                x.configure(bg=bg)
+
+    def target(y):
+        for i, r in enumerate(rows):
+            if y < r.winfo_rooty() + r.winfo_height() / 2:
+                return i
+        return len(rows) - 1
+
+    def press(e, i):
+        st.update(src=i, to=i, moved=False)
+
+    def motion(e):
+        if "src" not in st:
+            return
+        to = target(e.y_root)
+        st["moved"] = True
+        if to != st["to"]:
+            paint(st["to"], BG)
+            st["to"] = to
+        paint(to, DRAG_HOT)
+
+    def release(e):
+        if "src" not in st:
+            return
+        src, to, moved = st.pop("src"), st.pop("to"), st.pop("moved")
+        paint(to, BG)
+        if not moved or src == to:
+            return
+        new = list(codes)
+        new.insert(to, new.pop(src))
+        try:
+            dsa.set_watchlist(pet.ext_cfg(NAME), new)
+        except OSError as exc:
+            pet.say("改不了自选顺序：%s" % exc, 5)
+            return
+        pet.log("股票：自选顺序改成 %s" % ",".join(new))
+        _render_board(pet, w)
+
+    for i, r in enumerate(rows):
+        for x in [r] + [c for c in r.winfo_children() if c.cget("text") != "×"]:
+            x.bind("<ButtonPress-1>", lambda e, i=i: press(e, i))
+            x.bind("<B1-Motion>", motion)
+            x.bind("<ButtonRelease-1>", release)
 
 
 def _remove_mine(pet, w, code):

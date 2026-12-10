@@ -330,10 +330,11 @@ class Watcher(Poller):
         lines = []
         for s in fresh[:6]:
             parts = []
+            score = "（%+g）" % s["score"] if s.get("score") else ""
             if s["buy"]:
-                parts.append("买点 " + "、".join(s["buy"]))
+                parts.append("买点%s " % score + "、".join(s["buy"]))
             if s["sell"]:
-                parts.append("卖点 " + "、".join(s["sell"]))
+                parts.append("卖点%s " % score + "、".join(s["sell"]))
             if s["info"]:
                 parts.append("、".join(s["info"]))
             period = market.PERIOD_NAME.get(s.get("period"), "")

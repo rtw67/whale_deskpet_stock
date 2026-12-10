@@ -5,6 +5,7 @@ NAME = "rsi"
 TITLE = "RSI 超买超卖"
 SCOPE = "watch"
 PERIOD = "tier"
+WEIGHT = 1                        # 综合打分时的分量
 LOW, HIGH = 30, 70
 
 
