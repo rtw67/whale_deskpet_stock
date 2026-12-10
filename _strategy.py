@@ -25,6 +25,10 @@
     TIP = "强势选股"                 # 悬停说明（最多 4 个字），默认取 TITLE 前四个字
     SCHEDULE = "15:10"              # 可选：每个交易日这个点之后自动跑一次（不写就只在菜单里手动跑）
     MAX_CHECK = 200                 # 可选：最多精算几只（默认 200）
+    MENU = False                    # 可选：不进「选股 → 技术」菜单，只参与「今日关注」（单独跑没意义的加分项）
+
+「今日关注」：所有全市场策略各跑一遍，同一只票被几个策略选中就把 WEIGHT 加起来，合计 ≥ 2 的按分数排。
+事件型信号（金叉、突破）WEIGHT 给 2，状态型的加分项（趋势向上、放量上涨）给 1——单独命中加分项进不了单子。
 
 什么时候跑（盯自选）：按 K 线周期——30m 每半小时（10:00 … 14:30，14:50 再来一次）、day 每天 14:50、
 week 每周五 14:50（时间见 config 的 watch_signal_at）。同一个信号每天只提醒一次。
@@ -111,11 +115,13 @@ class Stock:
     """check(s) 拿到的东西。
 
     行情：s.code（sh600000）、s.code6（600000）、s.name、s.price、s.pct（今日涨跌幅 %）、s.period（这次用的 K 线）
-    K 线：s.bars [(时间, 收盘, 最高, 最低)]，旧的在前，最后一根是正在走的（用实时价更新过）
-          s.closes / s.highs / s.lows
+    K 线：s.bars [(时间, 收盘, 最高, 最低, 成交量)]，旧的在前，最后一根是正在走的（用实时价更新过）
+          s.closes / s.highs / s.lows / s.volumes（成交量可能是 None：数据源没给）
     指标：s.ma(n) / s.ema(n) 最后一个值；s.ma_series(n) / s.ema_series(n) 整个序列
           s.macd() -> (DIF, DEA, 柱) 三个序列；s.rsi(n=14)；s.kdj(n=9) -> (K, D, J)
           s.highest(n) / s.lowest(n)：最近 n 根（不含最后一根）的最高 / 最低价
+          s.vol_ratio(n=5)：最后一根的量 / 前 n 根的平均量（日 K 盘中按已过去的交易时间折算成全天量）；
+                            没有量的数据返回 None
           s.cross_up(a, b) / s.cross_down(a, b)：a 在最后一根上穿 / 下穿 b（序列或数）
     结果：s.buy(文字) / s.sell(文字) / s.info(文字)
     """
@@ -127,6 +133,7 @@ class Stock:
         self.closes = [b[1] for b in bars]
         self.highs = [b[2] for b in bars]
         self.lows = [b[3] for b in bars]
+        self.volumes = [b[4] if len(b) > 4 else None for b in bars]
 
     # 指标
     def ma_series(self, n):
@@ -155,6 +162,24 @@ class Stock:
 
     def lowest(self, n):
         return min(self.lows[-n - 1:-1]) if len(self.lows) > n else None
+
+    def vol_ratio(self, n=5):
+        vols = self.volumes
+        if len(vols) <= n or vols[-1] is None:
+            return None
+        prev = [v for v in vols[-n - 1:-1] if v]
+        if len(prev) < n:
+            return None
+        return vols[-1] * self._day_scale() / (sum(prev) / len(prev))
+
+    def _day_scale(self):
+        """日 K 盘中最后一根的量还没走完：按已经过去的交易时间折算成全天（至少按半小时算，免得开盘时放大太多）。"""
+        if self.period != "day" or not self.bars or self.bars[-1][0] != time.strftime("%Y%m%d"):
+            return 1.0
+        t = time.localtime()
+        m = t.tm_hour * 60 + t.tm_min
+        done = min(max(m - 570, 0), 120) + min(max(m - 780, 0), 120)      # 9:30-11:30、13:00-15:00
+        return 240.0 / max(done, 30) if done < 240 else 1.0
 
     cross_up = staticmethod(ind.cross_up)
     cross_down = staticmethod(ind.cross_down)
@@ -331,7 +356,7 @@ def market_report(res):
     return head, "\n".join(md), bubble + "\n点我看报告"
 
 
-def run_daily_pick(proxy, mods, scope, log=None):
+def run_daily_pick(proxy, mods, scope, log=None, min_score=2):
     """「今日关注」：所有全市场策略在选股范围里各跑一遍，合成一张单子。
     同一只票被几个策略选中就把权重加起来（买点加、卖点减），按合计分、再按选中它的策略数排。
     -> {"scope", "total", "strategies": [标题...], "picks": [{code, name, price, pct, score, hits: [(策略, 信号)]}]}"""
@@ -354,7 +379,7 @@ def run_daily_pick(proxy, mods, scope, log=None):
                 p["hits"].append((title(mod), sig))
     out = sorted(picks.values(), key=lambda p: (-p["score"], -len(p["hits"]), -(p["pct"] or 0)))
     return {"scope": scope_name, "total": total, "strategies": titles,
-            "picks": [p for p in out if p["score"] > 0]}
+            "picks": [p for p in out if p["score"] >= min_score]}
 
 
 def daily_pick_report(res, top=20):

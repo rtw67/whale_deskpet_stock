@@ -228,15 +228,17 @@ def _toggle_watch(pet):
 
 
 def _screen_entries(pet, p):
-    """「选股」子菜单：「关注」（所有全市场策略合成今日关注）、自定策略里能全市场跑的
-    （strategies/*.py，SCOPE 含 market）、DSA 自带的。都只在 screen_universe 的范围里选。"""
+    """「选股」子菜单：「关注」（所有全市场策略合成今日关注）、「技术」（自定策略里能全市场跑的，
+    strategies/*.py，SCOPE 含 market，MENU = False 的不列）、DSA 自带的。都只在 screen_universe 的范围里选。"""
     c = pet.ext_cfg(NAME)
     mods = [m for m in strategy.load(c, pet.log) if "market" in strategy.scopes(m)]
     daily = [{"label": "关注", "tip": "今日关注", "icon": "screen",
               "cb": lambda: p["market"].run_daily(c, mods)}] if mods else []
     mine = [{"label": strategy.label(m), "tip": strategy.tip(m), "icon": "screen",
-             "cb": lambda m=m: p["market"].run(m, c.get("proxy") or "")} for m in mods]
-    return daily + mine + [{"label": label, "tip": name[:4], "icon": ICONS.get(s),
+             "cb": lambda m=m: p["market"].run(m, c.get("proxy") or "")}
+            for m in mods if getattr(m, "MENU", True)]
+    tech = [{"label": "技术", "tip": "技术选股", "icon": "screen", "sub": True, "cb": lambda: mine}] if mine else []
+    return daily + tech + [{"label": label, "tip": name[:4], "icon": ICONS.get(s),
                     "cb": lambda s=s: dsa.run_screen(pet, s)}
                    for s, (label, name) in dsa.STRATEGIES.items()]
 

@@ -452,12 +452,13 @@ def _bar_key(s):
 
 
 def _daily_bars(proxy, code, n=8):
-    """日 K -> [(键, 收盘, 最高, 最低)]。等价于 _bars(..., "day")。"""
+    """日 K -> [(键, 收盘, 最高, 最低, 成交量)]。等价于 _bars(..., "day")。"""
     return _bars(proxy, code, "day", n)
 
 
 def _bars(proxy, code, period="day", n=70):
-    """K 线 -> [(键, 收盘, 最高, 最低)]，新的在后。period：30m / day / week。
+    """K 线 -> [(键, 收盘, 最高, 最低, 成交量)]，新的在后。period：30m / day / week。
+    成交量各家单位不一样（手 / 股），同一只票同一个来源里前后可比，算量比够用。
 
     30 分钟：东财 klt=30 -> 腾讯 m30 -> 新浪 scale=30；
     日 K：东财 -> 同花顺 -> 腾讯 -> 新浪；周 K：东财 -> 腾讯 -> 新浪（同花顺这个接口没有周线）。
@@ -465,19 +466,26 @@ def _bars(proxy, code, period="day", n=70):
     def em():
         q = urllib.parse.urlencode({"secid": _secid(code), "klt": PERIOD_KLT[period], "fqt": 1, "lmt": n,
                                     "end": "20500101", "fields1": "f1,f2,f3",
-                                    "fields2": "f51,f53,f54,f55"})
+                                    "fields2": "f51,f53,f54,f55,f56"})
         d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/kline/get?" + q,
                                           proxy, retry=False))
         rows = ((d or {}).get("data") or {}).get("klines") or []
-        return [(_bar_key(f[0]), float(f[1]), float(f[2]), float(f[3]))
+        return [(_bar_key(f[0]), float(f[1]), float(f[2]), float(f[3]), _num(f[4]) if len(f) > 4 else None)
                 for f in (r.split(",") for r in rows) if len(f) >= 4]
 
     def ths():
         if period != "day":
             raise OSError("同花顺这个接口只有日线")
         d = _ths("line/%s/01/last.js" % _ths_code(code), proxy)
-        return [(_bar_key(f[0]), float(f[4]), float(f[2]), float(f[3]))
+        bars = [(_bar_key(f[0]), float(f[4]), float(f[2]), float(f[3]), _num(f[5]) if len(f) > 5 else None)
                 for f in (p.split(",") for p in (d.get("data") or "").split(";")) if len(f) >= 5]
+        try:                                      # last.js 不含今天；today.js 是今天这一根（带成交量）
+            t = _ths("line/%s/01/today.js" % _ths_code(code), proxy).get(_ths_code(code)) or {}
+            if t.get("1") and t.get("11") and (not bars or bars[-1][0] < t["1"]):
+                bars.append((t["1"], float(t["11"]), float(t["8"]), float(t["9"]), _num(t.get("13"))))
+        except (net.ERRORS + (ValueError, KeyError)):
+            pass
+        return bars
 
     def qq():
         if period == "30m":
@@ -489,14 +497,15 @@ def _bars(proxy, code, period="day", n=70):
                              % (code, kind, n), proxy)
             data = (d.get("data") or {}).get(code) or {}
             rows = data.get("qfq" + kind) or data.get(kind) or []
-        return [(_bar_key(b[0]), float(b[2]), float(b[3]), float(b[4])) for b in rows if len(b) >= 5]
+        return [(_bar_key(b[0]), float(b[2]), float(b[3]), float(b[4]), _num(b[5]) if len(b) > 5 else None)
+                for b in rows if len(b) >= 5]
 
     def sina():
         scale = {"30m": 30, "day": 240, "week": 1200}[period]
         q = urllib.parse.urlencode({"symbol": code, "scale": scale, "ma": "no", "datalen": n})
         rows = net.get_json("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?" + q,
                             proxy)
-        return [(_bar_key(r["day"]), float(r["close"]), float(r["high"]), float(r["low"]))
+        return [(_bar_key(r["day"]), float(r["close"]), float(r["high"]), float(r["low"]), _num(r.get("volume")))
                 for r in rows or []]
 
     for get in (em, ths, qq, sina):
@@ -510,27 +519,40 @@ def _bars(proxy, code, period="day", n=70):
 
 
 # ---------------------------------------------------------------------- K 线最后一根
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _vol(bar):
+    return bar[4] if len(bar) > 4 else None
+
+
 def _update_live_bar(bars, period, today, price, high, low):
-    """用实时价更新正在走的这一根 K 线（没有就补上一根），免得信号用的是上一根的收盘价。"""
+    """用实时价更新正在走的这一根 K 线（没有就补上一根），免得信号用的是上一根的收盘价。
+    成交量沿用这一根原来的（行情源给的当天累计量）；补出来的新一根没有量（None）。"""
     if not price:
         return bars
-    bar = (today, price, max(high or price, price), min(low or price, price))
     if period == "30m":
         slot = today + time.strftime("%H%M")
         slot = slot[:10] + ("00" if slot[10:12] < "30" else "30")      # 当前这根 30 分钟 K 的开始时间
         if bars and bars[-1][0][:8] == today:
-            key = bars[-1][0]
-            return bars[:-1] + [(key, price, max(bars[-1][2], price), min(bars[-1][3], price))]
-        return bars + [(slot, price, price, price)]
+            b = bars[-1]
+            return bars[:-1] + [(b[0], price, max(b[2], price), min(b[3], price), _vol(b))]
+        return bars + [(slot, price, price, price, None)]
     if period == "day":
         if bars and bars[-1][0] == today:
-            return bars[:-1] + [bar]
-        return bars + [bar]
+            b = bars[-1]
+            return bars[:-1] + [(today, price, max(high or price, price, b[2]), min(low or price, price, b[3]), _vol(b))]
+        return bars + [(today, price, max(high or price, price), min(low or price, price), None)]
     # 周 K：最后一根是本周的话直接更新它，否则补一根（键用今天，排序仍在最后）
     monday = time.strftime("%Y%m%d", time.localtime(time.time() - time.localtime().tm_wday * 86400))
     if bars and bars[-1][0] >= monday:
-        return bars[:-1] + [(bars[-1][0], price, max(bars[-1][2], price), min(bars[-1][3], price))]
-    return bars + [(today, price, price, price)]
+        b = bars[-1]
+        return bars[:-1] + [(b[0], price, max(b[2], price), min(b[3], price), _vol(b))]
+    return bars + [(today, price, price, price, None)]
 
 
 def _benchmark(code):
@@ -554,7 +576,7 @@ EXTREMES = ((10, 100.0, "10 日"), (30, 200.0, "30 日"))
 
 def _dev_series(stock_bars, bench_bars, days=31):
     """最近 days 个交易日每天的偏离值 [(日期, 个股涨跌幅 - 基准指数涨跌幅)]，旧的在前。
-    bars 是 _bars() 的 [(键, 收盘, 最高, 最低)]。"""
+    bars 是 _bars() 的 [(键, 收盘, 最高, 最低, 成交量)]。"""
     smap = {b[0]: b[1] for b in stock_bars}
     bmap = {b[0]: b[1] for b in bench_bars}
     dates = sorted(set(smap) & set(bmap))[-(days + 1):]
@@ -593,7 +615,7 @@ def _with_today(bars, price):
     """日 K 里没有今天（同花顺这类）就用实时价补一根，让累计偏离算上今天的涨跌。"""
     today = time.strftime("%Y%m%d")
     if price and (not bars or bars[-1][0] < today):
-        bars = bars + [(today, price)]
+        bars = bars + [(today, price, price, price, None)]
     return bars
 
 
