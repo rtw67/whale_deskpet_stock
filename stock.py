@@ -82,6 +82,11 @@ desktop-pet 的 config.json 里：
                                    日标的用 30 分 K（每 30 分钟算一次，14:50 最后一次）
                                    周标的用日 K（每天 watch_signal_at）
                                    月标的用周 K（每周五 watch_signal_at）
+    watch_t              true      盘中做 T 提示：自选股离分时均价线远了、开始掉头时提示高抛 / 低吸（9:45~14:55）
+    watch_t_codes        []        只看这几只（代码列表）；空 = 所有自选
+    watch_t_dev          null      离均价线多远算远（%）；null = 按这只票最近 10 天平均振幅自动定（1%~4%）
+    watch_t_gap_minutes  30        同一只同方向多久内不重复
+    watch_t_max          2         同一只同方向每天最多提示几次（第二次要比第一次更远一个阈值）
     watch_signal_min_score 2       综合打分：同一只票各策略的买点加分、卖点减分（权重见策略的 WEIGHT，
                                    均线 / MACD 金叉死叉 2，20 均线、RSI、KDJ 1），合计 ≥2 才报买点、≤-2 才报卖点，
                                    中间的算观望不提醒——不会出现又买又卖

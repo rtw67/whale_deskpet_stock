@@ -18,6 +18,7 @@
     全市场接近严重异常波动标准（10 日偏离 ±100%/-50%、30 日 ±200%/-70%）  watch_extreme_margin
     自选股买卖点（均线 / MACD / RSI / 20 日线 / KDJ）：日标的每 30 分钟，周标的天 K 每天 14:50，
     月标的周 K 每周五 14:50                                                  watch_signals / watch_signal_at
+    自选股盘中做 T：离分时均价线远了、开始掉头时提示高抛 / 低吸（算法见 _tsignal.py）  watch_t_*
 同一个对象 10 分钟内不重复提醒（watch_quiet_minutes）。
 """
 
@@ -29,7 +30,8 @@ from deskpet import net
 import _dsa as dsa
 import _market as market
 import _strategy as strategy
-from _common import Poller, fmt_amount, fmt_inflow, fmt_points, in_session
+import _tsignal as tsignal
+from _common import Poller, fmt_amount, fmt_inflow, fmt_points, in_session, pmap
 
 MAIN_IDX = ("上证指数", "深证成指", "创业板指")     # 异动只报这三条，其余只在盘面窗口看
 FIVE_MIN = 4.5 * 60                               # 历史至少有这么长，才算得出「5 分钟」的变化
@@ -68,6 +70,8 @@ class Watcher(Poller):
         self.profile_day = ""
         self.updated = ""
         self.alerts = deque(maxlen=50)         # [(时间, 文字)]
+        self.t_dev = {}                        # 做 T：代码 -> (日期, 偏离阈值 %)，一天算一次（只在后台线程里读写）
+        self.t_done = {}                       # 做 T：(代码, high/low) -> [(HH:MM, 价格)]，当天提示过的
 
     @property
     def enabled(self):
@@ -137,6 +141,8 @@ class Watcher(Poller):
                     int(cfg.get("watch_extreme_cap", 150)))
             except net.ERRORS:
                 pass
+        if cfg.get("watch_t", True) and tsignal.START <= time.strftime("%H%M") <= tsignal.END:
+            res["t"] = self._t_data(proxy, cfg)
         day = time.strftime("%Y-%m-%d")
         if self.profile_day != day:
             try:
@@ -154,6 +160,7 @@ class Watcher(Poller):
         if day != self.today:                                      # 新的一天：关口重新算，过期的静默也清掉
             self.today, self.crossed = day, set()
             self.sig_seen.clear()
+            self.t_done = {}
             self.quiet = {k: t for k, t in self.quiet.items() if t > now}
             self.idx_hist.clear()
             self.board_hist.clear()
@@ -192,6 +199,7 @@ class Watcher(Poller):
         self._check_volume(now)
         self._check_etfs(idx, now)
         self._check_stocks(now)
+        self._check_t(res.get("t"), now)
         self._check_extremes(now)
 
     # ------------------------------------------------------------------ 大盘放量
@@ -346,6 +354,69 @@ class Watcher(Poller):
         self.pet.log("盯盘：%s" % text.replace("\n", " "))
         self.pet.say(text, 20)
         self.pet.cheer(1.5)
+
+    # ------------------------------------------------------------------ 做 T
+    def _t_data(self, proxy, cfg):
+        """后台线程：做 T 要看的自选股今天的分时 -> [(代码, 昨收, 分时, 偏离阈值)]。"""
+        codes = cfg.get("watch_t_codes") or dsa.watchlist(cfg)
+        codes = [c for c in (market.a_share(x) for x in codes) if c and not c.startswith("bj")]
+        today = time.strftime("%Y%m%d")
+
+        def one(code):
+            try:
+                pre, mins, _ = market.today_minutes(proxy, code)
+            except net.ERRORS:
+                return None
+            dev = cfg.get("watch_t_dev")
+            if dev is None:
+                hit = self.t_dev.get(code)
+                if not hit or hit[0] != today:
+                    try:
+                        bars = [b for b in market._bars(proxy, code, "day", 15) if b[0] < today]
+                        hit = self.t_dev[code] = (today, tsignal.auto_dev(bars))
+                    except net.ERRORS:
+                        hit = (today, 1.5)
+                dev = hit[1]
+            return code, pre, mins, float(dev)
+        return [r for r in pmap(one, codes) if r and r[2]]
+
+    def _check_t(self, data, now):
+        """做 T 提示：同一只票同方向 watch_t_gap_minutes（默认 30）分钟内不重复、每天最多 watch_t_max（默认 2）次，
+        第二次要比第一次再远一个阈值（更高才再提示高抛、更低才再提示低吸）。做过反方向的话顺带说一下差价。"""
+        if not data:
+            return
+        gap = float(self.cfg.get("watch_t_gap_minutes", 30)) * 60
+        most = int(self.cfg.get("watch_t_max", 2))
+        hm = time.strftime("%H:%M", time.localtime(now))
+        for code, pre, mins, dev in data:
+            q = self.stocks.get(code) or {}
+            name = q.get("name") or code[2:]
+            pct = (mins[-1][1] / pre - 1) * 100 if pre else q.get("pct")
+            sig = tsignal.t_signal(mins, dev, pct, market._stock_limit(code, name))
+            if not sig:
+                continue
+            kind, price = sig["kind"], sig["price"]
+            done = self.t_done.setdefault((code, kind), [])
+            if done:
+                last_t, last_p = done[-1]
+                farther = (price / last_p - 1) * 100 * (1 if kind == "high" else -1)
+                if len(done) >= most or now - last_t < gap or farther < dev:
+                    continue
+            done.append((now, price))
+            high = kind == "high"
+            text = "做 T「%s」%s %.2f：比均价 %.2f %s %.1f%%，%s" % (
+                name, "高抛" if high else "低吸", price, sig["avg"], "高" if high else "低", abs(sig["off"]),
+                "冲高回落" if high else "止跌回升")
+            other = self.t_done.get((code, "low" if high else "high"))
+            if other:
+                t0, p0 = other[-1]
+                text += "（%s %s %.2f，差价 %+.1f%%）" % (
+                    time.strftime("%H:%M", time.localtime(t0)), "低吸" if high else "高抛", p0,
+                    (price / p0 - 1) * 100 * (1 if high else -1))
+            if sig["against"]:
+                text += "\n今天单边%s，逆着做小心%s" % ("上涨" if high else "下跌", "卖飞" if high else "接刀")
+            self.pet.log("做 T：%s %s 偏离 %+.1f%%（阈值 %.1f%%）" % (hm, name, sig["off"], dev))
+            self._emit(now, text, urgent=True, seconds=15)
 
     def _check_extremes(self, now):
         """全市场严重异常波动（只看上涨）的提醒，已经触发的只在盘面里看：
