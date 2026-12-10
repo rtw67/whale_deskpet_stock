@@ -378,9 +378,12 @@ PERIOD_NAME = {"30m": "30 分 K", "day": "日 K", "week": "周 K"}
 
 def signal_period_for(code, periods=None):
     """这只股票按自选分级用哪种 K 线算买卖点：日标的 30 分 K、周标的日 K、月标的周 K。
-    分级存在 data/stock_tiers.json（没有记录就是日标的）。"""
+    分级存在 data/stock_tiers.json（没有记录就是日标的）。那里的代码和自选列表一样是 002714 这种，
+    调用方可能传 sz002714：带不带市场前缀都认。"""
     d = load_json(data_path("stock_tiers.json"), {}) or {}
-    tier = d.get(str(code).lower(), "daily")
+    c = str(code).lower()
+    keys = [c, c[2:]] if c[:2] in ("sh", "sz", "bj") and c[2:].isdigit() else [c]
+    tier = next((d[k] for k in keys if k in d), "daily")
     mapping = dict(TIER_PERIOD, **(periods or {}))
     return mapping.get(tier, "30m"), tier
 
