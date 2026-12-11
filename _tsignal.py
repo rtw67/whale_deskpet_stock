@@ -5,9 +5,21 @@
     低吸：现价比均价低 dev% 以上，在今天振幅的下沿，而且从最近 5 分钟的低点回升了（止跌）
 
 dev 按这只票最近 10 天的平均振幅自动定（振幅的 0.35 倍，夹在 1%~4% 之间）：大盘股 1% 就算远，妖股要 3%~4%。
-开盘 15 分钟内均价线还没稳、14:55 以后来不及反向操作，都不提示；离涨跌停不到 1.5% 的也不提示（封板 / 压板不是做 T 的时机）；
-单边行情（9:45 以后 85% 以上的时间都在均价线上方 / 下方）时逆着走的高抛 / 低吸照样提示，但标出来：
-单边日做反 T 容易卖飞 / 接刀（回放过：硬过滤会把「涨了一上午突然跳水」这种最该高抛的也滤掉）。
+开盘 15 分钟内均价线还没稳、14:55 以后来不及反向操作，都不提示；离涨跌停不到 1.5% 的也不提示（封板 / 压板不是做 T 的时机）。
+
+光有上面这些（「候选」）成功率不高。拿 A500 全部、21 个交易日（2026-11 ~ 12）的 5 分钟 K 回测
+（成功 = 之后先朝提示方向走出 max(1%, dev/2)，没先反着走这么多）：全部候选 3468 次只有 26% 成功、收盘平均亏 0.7%——
+主要输在大盘带着走的时候（大盘拉升日一大片票同时「高抛」，几乎全错）。再要求下面三条都满足（judge）：
+
+    大盘不同向：对应指数（上证 / 深成 / 创业板 / 科创 50）在它自己均价线的另一边——高抛时大盘在均价线下方
+                （大盘已经走弱、这只票还在冲），低吸反过来。偏离是这只票自己的，不是大盘带的
+    到了关键位：高抛在昨日高点 / 20 日高点附近（压力），低吸在昨日低点 / 20 日低点 / 20 日线附近（支撑）
+    这只票今天不是单边：10:30 以后 85% 以上的时间都在均价线同一侧算单边，逆着单边做容易卖飞 / 接刀
+
+三条都满足的：挑条件用的 300 只里 36 次、69% 成功；没参与挑条件的另外 200 只里 26 次、62% 成功；
+合计 62 次约 66% 成功、收盘平均赚 0.8%，分散在十几个交易日里。代价是少：一只票平均一个多月一次。
+这段时间大盘偏弱，低吸的样本只有几次，说不准；高抛的结论更可靠。
+回测里看不出用处的（缩量、顺日线趋势、偏离特别大、大盘同步掉头）没放进来。
 都是纯计算，不联网；盯盘（_watch.py）负责拉数据、去重和冒气泡。
 """
 
@@ -15,6 +27,7 @@ START, END = "0945", "1455"
 EDGE = 0.25                      # 「上沿 / 下沿」：今天振幅最上面 / 最下面的这么多
 TURN = 0.003                     # 从最近 5 分钟的高点回落 / 低点回升至少 0.3% 才算掉头
 ONE_SIDE = 0.85                  # 这么多时间在均价线同一侧算单边
+INDEX_SAME = 0.0                 # 大盘同方向离均价线超过这么多（%）就算大盘带的（0 = 大盘得在均价线另一边）
 
 
 def _tmin(hhmm):
@@ -47,11 +60,31 @@ def one_side(mins):
         if t >= START and w:
             n += 1
             above += p > pw / w
-    return above / n if n >= 45 else None             # 10:30 以前时间太短，谈不上单边
+    return above / n if n and mins[-1][0] >= "1030" else None      # 10:30 以前时间太短，谈不上单边
+
+
+def day_context(bars, day):
+    """日 K（_bars 的格式）-> 这一天之前的日线背景：昨日高低、20 日线、20 日高低。"""
+    prev = [b for b in bars if b[0] < day]
+    if len(prev) < 20:
+        return {}
+    last20 = prev[-20:]
+    return {"prev_high": prev[-1][2], "prev_low": prev[-1][3], "ma20": sum(b[1] for b in last20) / 20,
+            "high20": max(b[2] for b in last20), "low20": min(b[3] for b in last20)}
+
+
+def index_for(code):
+    """这只票看哪个指数：创业板看创业板指、科创板看科创 50，其余沪市看上证、深市看深证成指。"""
+    c = code[2:]
+    if c.startswith(("300", "301")):
+        return "sz399006"
+    if c.startswith("688"):
+        return "sh000688"
+    return "sh000001" if code.startswith("sh") else "sz399001"
 
 
 def t_signal(mins, dev, pct=None, limit=10.0):
-    """-> {"kind": "high" / "low", "price", "avg", "off": 偏离 %, "against": 是不是逆着单边行情} 或 None。"""
+    """候选信号 -> {"kind": "high" / "low", "price", "avg", "off": 偏离 %, "side": 均价线上方时间占比或 None} 或 None。"""
     if not mins or not (START <= mins[-1][0] <= END):
         return None
     if pct is not None and abs(pct) >= limit - 1.5:
@@ -71,6 +104,40 @@ def t_signal(mins, dev, pct=None, limit=10.0):
         kind = "low"
     else:
         return None
-    side = one_side(mins)
-    against = side is not None and (side >= ONE_SIDE if kind == "high" else side <= 1 - ONE_SIDE)
-    return {"kind": kind, "price": price, "avg": avg, "off": off, "against": against}
+    return {"kind": kind, "price": price, "avg": avg, "off": off, "side": one_side(mins)}
+
+
+def judge(sig, ctx, index_mins):
+    """候选信号够不够格提示 -> (够格, [满足的理由], [差的条件])。三条见模块说明，都满足才够格。"""
+    high = sig["kind"] == "high"
+    price = sig["price"]
+    ok, miss = [], []
+    iavg = avg_price(index_mins) if index_mins else None
+    if iavg:
+        ioff = (index_mins[-1][1] / iavg - 1) * 100
+        if ioff * (1 if high else -1) < INDEX_SAME:
+            ok.append("大盘%s" % ("在走弱" if high else "在走强"))
+        else:
+            miss.append("大盘也在%s（离均价 %+.2f%%）" % ("冲高" if high else "下跌", ioff))
+    else:
+        miss.append("大盘分时拉不到")
+    if not ctx:
+        miss.append("日线拉不到")
+    elif high and price >= ctx["prev_high"] * 0.995:
+        ok.append("到昨日高点 %.2f" % ctx["prev_high"])
+    elif high and price >= ctx["high20"] * 0.99:
+        ok.append("到 20 日高点 %.2f" % ctx["high20"])
+    elif not high and price <= ctx["prev_low"] * 1.005:
+        ok.append("到昨日低点 %.2f" % ctx["prev_low"])
+    elif not high and price <= ctx["low20"] * 1.01:
+        ok.append("到 20 日低点 %.2f" % ctx["low20"])
+    elif not high and abs(price / ctx["ma20"] - 1) <= 0.01:
+        ok.append("到 20 日线 %.2f" % ctx["ma20"])
+    else:
+        miss.append("没到关键位")
+    side = sig.get("side")
+    if side is not None and (side >= ONE_SIDE if high else side <= 1 - ONE_SIDE):
+        miss.append("今天单边%s" % ("上涨" if high else "下跌"))
+    elif side is not None and 0.3 <= side <= 0.7:
+        ok.append("今天震荡")
+    return not miss, ok, miss

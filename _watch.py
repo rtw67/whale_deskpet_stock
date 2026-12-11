@@ -73,7 +73,7 @@ class Watcher(Poller):
         self.profile_day = ""
         self.updated = ""
         self.alerts = deque(maxlen=50)         # [(时间, 文字)]
-        self.t_dev = {}                        # 做 T：代码 -> (日期, 偏离阈值 %)，一天算一次（只在后台线程里读写）
+        self.t_day = {}                        # 做 T：代码 -> (日期, 偏离阈值 %, 日线背景)，一天算一次（只在后台线程里读写）
         self.t_done = {}                       # 做 T：(代码, high/low) -> [(HH:MM, 价格)]，当天提示过的
 
     @property
@@ -367,7 +367,8 @@ class Watcher(Poller):
 
     # ------------------------------------------------------------------ 做 T
     def _t_data(self, proxy, cfg):
-        """后台线程：做 T 要看的自选股今天的分时 -> [(代码, 昨收, 分时, 偏离阈值)]。"""
+        """后台线程：做 T 要看的自选股今天的分时、日线背景，和它们对应指数的分时
+        -> {"stocks": [(代码, 昨收, 分时, 偏离阈值, 日线背景)], "index": {指数代码: 分时}}。"""
         codes = cfg.get("watch_t_codes") or dsa.watchlist(cfg)
         codes = [c for c in (market.a_share(x) for x in codes) if c and not c.startswith("bj")]
         today = time.strftime("%Y%m%d")
@@ -377,35 +378,53 @@ class Watcher(Poller):
                 pre, mins, _ = market.today_minutes(proxy, code)
             except net.ERRORS:
                 return None
+            hit = self.t_day.get(code)
+            if not hit or hit[0] != today:
+                try:
+                    bars = market._bars(proxy, code, "day", 40)
+                    prev = [b for b in bars if b[0] < today]
+                    hit = self.t_day[code] = (today, tsignal.auto_dev(prev[-15:]), tsignal.day_context(bars, today))
+                except net.ERRORS:
+                    hit = (today, 1.5, {})
             dev = cfg.get("watch_t_dev")
-            if dev is None:
-                hit = self.t_dev.get(code)
-                if not hit or hit[0] != today:
-                    try:
-                        bars = [b for b in market._bars(proxy, code, "day", 15) if b[0] < today]
-                        hit = self.t_dev[code] = (today, tsignal.auto_dev(bars))
-                    except net.ERRORS:
-                        hit = (today, 1.5)
-                dev = hit[1]
-            return code, pre, mins, float(dev)
-        return [r for r in pmap(one, codes) if r and r[2]]
+            return code, pre, mins, float(dev if dev is not None else hit[1]), hit[2]
+
+        def index(code):
+            try:
+                return code, market.today_minutes(proxy, code)[1]
+            except net.ERRORS:
+                return code, None
+        stocks = [r for r in pmap(one, codes) if r and r[2]]
+        idx = dict(pmap(index, sorted({tsignal.index_for(r[0]) for r in stocks}))) if stocks else {}
+        return {"stocks": stocks, "index": idx}
 
     def _check_t(self, data, now):
-        """做 T 提示：同一只票同方向 watch_t_gap_minutes（默认 30）分钟内不重复、每天最多 watch_t_max（默认 2）次，
+        """做 T 提示：候选信号（tsignal.t_signal）还要过 tsignal.judge 的三条（大盘不同向、到关键位、不是单边）才提示；
+        watch_t_strict 设成 false 就候选都提示（回测成功率只有两三成，不建议）。
+        同一只票同方向 watch_t_gap_minutes（默认 30）分钟内不重复、每天最多 watch_t_max（默认 2）次，
         第二次要比第一次再远一个阈值（更高才再提示高抛、更低才再提示低吸）。做过反方向的话顺带说一下差价。"""
         if not data:
             return
         gap = float(self.cfg.get("watch_t_gap_minutes", 30)) * 60
         most = int(self.cfg.get("watch_t_max", 2))
+        strict = self.cfg.get("watch_t_strict", True)
         hm = time.strftime("%H:%M", time.localtime(now))
-        for code, pre, mins, dev in data:
+        for code, pre, mins, dev, ctx in data["stocks"]:
             q = self.stocks.get(code) or {}
             name = q.get("name") or code[2:]
             pct = (mins[-1][1] / pre - 1) * 100 if pre else q.get("pct")
             sig = tsignal.t_signal(mins, dev, pct, market._stock_limit(code, name))
             if not sig:
                 continue
+            good, why, miss = tsignal.judge(sig, ctx, data["index"].get(tsignal.index_for(code)))
             kind, price = sig["kind"], sig["price"]
+            seen = ("t-cand", code, kind, hm)
+            if strict and not good:
+                if seen not in self.crossed:               # 同一分钟只记一次
+                    self.crossed.add(seen)
+                    self.pet.log("做 T：%s %s %s %.2f 是候选，没提示（%s）" % (
+                        hm, name, "高抛" if kind == "high" else "低吸", price, "、".join(miss)))
+                continue
             done = self.t_done.setdefault((code, kind), [])
             if done:
                 last_t, last_p = done[-1]
@@ -423,9 +442,12 @@ class Watcher(Poller):
                 text += "（%s %s %.2f，差价 %+.1f%%）" % (
                     time.strftime("%H:%M", time.localtime(t0)), "低吸" if high else "高抛", p0,
                     (price / p0 - 1) * 100 * (1 if high else -1))
-            if sig["against"]:
-                text += "\n今天单边%s，逆着做小心%s" % ("上涨" if high else "下跌", "卖飞" if high else "接刀")
-            self.pet.log("做 T：%s %s 偏离 %+.1f%%（阈值 %.1f%%）" % (hm, name, sig["off"], dev))
+            if good:
+                text += "\n" + "、".join(why)
+            else:
+                text += "\n把握不大：" + "、".join(miss)
+            self.pet.log("做 T：%s %s 偏离 %+.1f%%（阈值 %.1f%%）%s" % (
+                hm, name, sig["off"], dev, "" if good else "，不够格：" + "、".join(miss)))
             self._emit(now, text, urgent=True, seconds=15)
 
     def _check_extremes(self, now):

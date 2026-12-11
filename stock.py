@@ -83,6 +83,8 @@ desktop-pet 的 config.json 里：
                                    周标的用日 K（每天 watch_signal_at）
                                    月标的用周 K（每周五 watch_signal_at）
     watch_t              true      盘中做 T 提示：自选股离分时均价线远了、开始掉头时提示高抛 / 低吸（9:45~14:55）
+    watch_t_strict       true      只提示把握大的：大盘不同向、到了关键位、不是单边（回测约 66% 成功，一只票一个多月一次）；
+                                   false = 候选都提示（回测只有 26% 成功，不建议）。条件和回测见 _tsignal.py
     watch_t_codes        []        只看这几只（代码列表）；空 = 所有自选
     watch_t_dev          null      离均价线多远算远（%）；null = 按这只票最近 10 天平均振幅自动定（1%~4%）
     watch_t_gap_minutes  30        同一只同方向多久内不重复
