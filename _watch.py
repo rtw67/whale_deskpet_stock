@@ -75,6 +75,7 @@ class Watcher(Poller):
         self.alerts = deque(maxlen=50)         # [(时间, 文字)]
         self.t_day = {}                        # 做 T：代码 -> (日期, 偏离阈值 %, 日线背景, 前一天分时)，一天一次（只在后台线程里读写）
         self.t_done = {}                       # 做 T：(代码, high/low) -> [(HH:MM, 价格)]，当天提示过的
+        self.t_open = {}                       # 做 T：代码 -> 还没接回的那一笔 {kind, price, avg, at}
 
     @property
     def enabled(self):
@@ -169,6 +170,7 @@ class Watcher(Poller):
             self.today, self.crossed = day, set()
             self.sig_seen.clear()
             self.t_done = {}
+            self.t_open = {}
             self.quiet = {k: t for k, t in self.quiet.items() if t > now}
             self.idx_hist.clear()
             self.board_hist.clear()
@@ -406,10 +408,11 @@ class Watcher(Poller):
         return {"stocks": stocks, "index": idx}
 
     def _check_t(self, data, now):
-        """做 T 提示：候选信号（tsignal.t_signal）还要过 tsignal.judge 的三条（大盘不同向、到关键位、不是单边）才提示；
+        """做 T 提示：候选信号（tsignal.t_signal）还要过 tsignal.judge 的几条（见 _tsignal.py）才提示；
         watch_t_strict 设成 false 就候选都提示（回测成功率只有两三成，不建议）。
         同一只票同方向 watch_t_gap_minutes（默认 30）分钟内不重复、每天最多 watch_t_max（默认 2）次，
-        第二次要比第一次再远一个阈值（更高才再提示高抛、更低才再提示低吸）。做过反方向的话顺带说一下差价。"""
+        第二次要比第一次再远一个阈值（更高才再提示高抛、更低才再提示低吸）。做过反方向的话顺带说一下差价。
+        提示过的那一笔记着，再提示什么时候接回（见 _check_t_close）。"""
         if not data:
             return
         gap = float(self.cfg.get("watch_t_gap_minutes", 30)) * 60
@@ -419,6 +422,8 @@ class Watcher(Poller):
         for code, pre, mins, dev, ctx, warm in data["stocks"]:
             q = self.stocks.get(code) or {}
             name = q.get("name") or code[2:]
+            if self._check_t_close(code, name, mins, hm, now):
+                continue
             pct = (mins[-1][1] / pre - 1) * 100 if pre else q.get("pct")
             sig = tsignal.t_signal(mins, dev, pct, market._stock_limit(code, name))
             if not sig:
@@ -454,9 +459,39 @@ class Watcher(Poller):
                 text += "\n" + "、".join(why)
             else:
                 text += "\n把握不大：" + "、".join(miss)
+            o = self.t_open.get(code)
+            if o and o["kind"] != kind:                    # 反方向的这一下正好把上一笔接回来了
+                del self.t_open[code]
+            else:
+                text += "\n回到均价 %.2f 附近%s，没回到 14:50 提醒你尾盘%s" % (
+                    sig["avg"], "可以接回" if high else "可以卖出", "接回" if high else "卖出")
+                self.t_open[code] = {"kind": kind, "price": price, "avg": sig["avg"], "at": now}
             self.pet.log("做 T：%s %s 偏离 %+.1f%%（阈值 %.1f%%）%s" % (
                 hm, name, sig["off"], dev, "" if good else "，不够格：" + "、".join(miss)))
             self._emit(now, text, urgent=True, seconds=15)
+
+    def _check_t_close(self, code, name, mins, hm, now):
+        """提示过高抛 / 低吸的那一笔什么时候反向做回来：价格回到提示时的分时均价就提示；一直没回到，14:50 提示尾盘做回来。
+        回测（够格的 59 次）：回到均价就接 平均 +0.80%、43 次赚钱；一直拿到 14:50 平均 +0.95%、39 次赚钱；
+        到目标幅度就接 +0.55%；加止损反而更差（+0.5% 左右），所以不提示止损。提示了返回 True。"""
+        o = self.t_open.get(code)
+        if not o or not mins:
+            return False
+        price = mins[-1][1]
+        high = o["kind"] == "high"
+        back = price <= o["avg"] if high else price >= o["avg"]
+        if not back and hm < "14:50":
+            return False
+        del self.t_open[code]
+        gain = (o["price"] - price if high else price - o["price"]) / o["price"] * 100
+        text = "做 T「%s」%s %.2f（%s）：%s %s %.2f，差价 %+.1f%%" % (
+            name, "可以接回" if high else "可以卖出", price, "回到均价" if back else "尾盘",
+            time.strftime("%H:%M", time.localtime(o["at"])), "高抛" if high else "低吸", o["price"], gain)
+        if not high:
+            text += "\n（卖的是底仓里等量的老股，今天买的明天才能卖）"
+        self.pet.log("做 T：%s %s %s，差价 %+.1f%%" % (hm, name, "回到均价" if back else "尾盘", gain))
+        self._emit(now, text, urgent=True, seconds=15)
+        return True
 
     def _check_extremes(self, now):
         """全市场严重异常波动（只看上涨）的提醒，已经触发的只在盘面里看：
