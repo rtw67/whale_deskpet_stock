@@ -149,10 +149,13 @@ def _sina_indexes(proxy):
 
 
 # ---------------------------------------------------------------------- 板块
-def fetch_boards(proxy, limit=50, desc=True, concept=False):
-    """行业（或概念）板块按涨跌幅排 -> (列表, 来源)。东财带主力净流入和成交额；新浪只有行业，两样都没有。"""
+def fetch_boards(proxy, limit=50, desc=True, concept=False, by="pct"):
+    """行业（或概念）板块按涨跌幅（by="pct"）或主力净流入（by="inflow"）排 -> (列表, 来源)。
+    东财带主力净流入和成交额；新浪只有行业：按涨幅排时没有资金，按资金排时用新浪的板块资金流
+    （那是全部成交的净流入，不分主力；成交额用流入 + 流出近似）。"""
     q = urllib.parse.urlencode({"pn": 1, "pz": limit, "po": 1 if desc else 0, "np": 1, "fltt": 2,
-                                "invt": 2, "fid": "f3", "fs": "m:90+t:%d" % (3 if concept else 2),
+                                "invt": 2, "fid": "f62" if by == "inflow" else "f3",
+                                "fs": "m:90+t:%d" % (3 if concept else 2),
                                 "fields": "f3,f12,f14,f6,f62"})
     try:
         rows = _eastmoney("https://push2.eastmoney.com/api/qt/clist/get?" + q, proxy)
@@ -160,10 +163,30 @@ def fetch_boards(proxy, limit=50, desc=True, concept=False):
                  "amount": r.get("f6")}
                 for r in rows], "东财"
     except net.ERRORS:
+        if by == "inflow":
+            return _sina_flow(proxy, limit, desc), "新浪"
         if concept:                                                # 新浪没有概念板块
             return [], "新浪"
         out = sorted(_sina_boards(proxy), key=lambda b: b["pct"], reverse=desc)
         return out[:limit], "新浪"
+
+
+def _sina_flow(proxy, limit, desc):
+    """新浪行业板块资金流（MoneyFlow.ssl_bkzj_bk，fenlei=0 是新浪行业，和 newSinaHy 的板块对得上）。"""
+    q = urllib.parse.urlencode({"page": 1, "num": limit, "sort": "netamount", "asc": 0 if desc else 1, "fenlei": 0})
+    rows = net.get_json("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                        "MoneyFlow.ssl_bkzj_bk?" + q, proxy, headers=SINA_REF)
+    out = []
+    for r in rows or []:
+        try:
+            out.append({"code": r["category"], "name": r["name"], "pct": round(float(r["avg_changeratio"]) * 100, 2),
+                        "inflow": float(r["netamount"]),
+                        "amount": float(r["inamount"]) + float(r["outamount"])})
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not out:
+        raise OSError("新浪没返回板块资金流")
+    return out
 
 
 def _sina_boards(proxy):

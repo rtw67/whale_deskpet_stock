@@ -54,6 +54,9 @@ class Watcher(Poller):
         self.idx = []                          # 最近一次快照（给盘面窗口看）
         self.boards = []
         self.low_boards = []
+        self.flow_in = []                      # 主力净流入最多 / 流出最多的行业板块（只有东财有）
+        self.flow_out = []
+        self.flow_source = ""                  # 东财（主力净流入）/ 新浪（全部成交的净流入）
         self.volume = None
         self.market = None                     # 全市场涨跌家数、分布、涨跌停（盘面看，不提醒）
         self.market_at = 0.0
@@ -105,6 +108,11 @@ class Watcher(Poller):
             res["low"] = market.fetch_boards(proxy, limit=10, desc=False)[0]
         except net.ERRORS:
             res["low"] = []
+        try:
+            res["flow_in"], res["flow_src"] = market.fetch_boards(proxy, limit=40, by="inflow")
+            res["flow_out"] = market.fetch_boards(proxy, limit=40, desc=False, by="inflow")[0]
+        except net.ERRORS:
+            res["flow_in"] = res["flow_out"] = []
         etfs = market.etf_list(cfg)
         if etfs:                                                   # 配成空的就是不盯 ETF
             res["etfs"] = market.fetch_etfs(proxy, etfs)
@@ -166,6 +174,8 @@ class Watcher(Poller):
             self.board_hist.clear()
         idx = res.get("idx") or []
         self.idx, self.boards, self.low_boards = idx, res.get("boards") or [], res.get("low") or []
+        self.flow_in, self.flow_out = res.get("flow_in") or [], res.get("flow_out") or []
+        self.flow_source = res.get("flow_src") or ""
         if res.get("market"):
             self.market, self.market_at = res["market"], res["market"]["at"]
         self.idx_source = res.get("idx_src") or ""

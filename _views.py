@@ -231,7 +231,21 @@ def _layout():
 
 
 def _save_layout(lay):
-    save_json(data_path(LAYOUT_FILE), lay)
+    d = load_json(data_path(LAYOUT_FILE), {}) or {}
+    d.update(lay)                                  # 同一个文件里还存着板块的排序方式，别冲掉
+    save_json(data_path(LAYOUT_FILE), d)
+
+
+def _board_sort():
+    """板块模块按什么排：pct（涨幅）/ inflow（资金）。"""
+    return (load_json(data_path(LAYOUT_FILE), {}) or {}).get("boards_sort", "pct")
+
+
+def _set_board_sort(pet, w, how):
+    d = load_json(data_path(LAYOUT_FILE), {}) or {}
+    d["boards_sort"] = how
+    save_json(data_path(LAYOUT_FILE), d)
+    _render_board(pet, w)
 
 
 def _toggle_layout_edit(pet, w):
@@ -478,17 +492,35 @@ def _m_volume(pet, body, w, head, title):
 
 
 def _m_boards(pet, body, w, head, title):
-    """领涨 / 领跌板块（成交额太小的细分行业不列）；点一行看这个板块的个股。"""
-    if not w.boards:
-        tk.Label(body, text="还没有数据", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
-        return
+    """板块：标题栏「涨幅 / 资金」切换。涨幅看领涨 / 领跌，资金看主力净流入 / 净流出最多的
+    （成交额太小的细分行业不列）；点一行看这个板块的个股。排序方式记在布局文件里。"""
+    sort = _board_sort()
+    for text, how in (("资金", "inflow"), ("涨幅", "pct")):          # side="right"：显示出来是 涨幅 资金
+        on = how == sort
+        b = tk.Label(head, text=text, bg=BG, fg=TITLE_FG if on else LINK_FG,
+                     font=(FONT, 8, "bold" if on else "normal"), cursor="" if on else "hand2")
+        b.pack(side="right", padx=(6, 0))
+        if not on:
+            b.bind("<Button-1>", lambda e, how=how: _set_board_sort(pet, w, how))
+    title.configure(text="板块资金" if sort == "inflow" else "板块涨幅")
     min_amt = float(w.cfg.get("watch_sector_min_amount", 5e9))
-    tk.Label(body, text="领涨", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
-    for b in _big_boards(market.dedupe_boards(w.boards), min_amt)[:6]:
-        _board_row(pet, body, b, UP_FG)
-    tk.Label(body, text="领跌", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w", pady=(4, 0))
-    for b in _big_boards(market.dedupe_boards(w.low_boards or w.boards[-4:]), min_amt)[:4]:
-        _board_row(pet, body, b, DOWN_FG)
+    if sort == "inflow":
+        if not w.flow_in:
+            tk.Label(body, text="资金流向暂时拉不到" if w.boards else "还没有数据",
+                     bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
+            return
+        who = "主力" if w.flow_source == "东财" else ""             # 新浪的是全部成交的净流入
+        groups = ((who + "净流入（%s）" % w.flow_source, [b for b in w.flow_in if (b.get("inflow") or 0) > 0], 6),
+                  (who + "净流出", [b for b in w.flow_out if (b.get("inflow") or 0) < 0], 4))
+    else:
+        if not w.boards:
+            tk.Label(body, text="还没有数据", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
+            return
+        groups = (("领涨", w.boards, 6), ("领跌", w.low_boards or w.boards[-4:], 4))
+    for i, (name, boards, n) in enumerate(groups):
+        tk.Label(body, text=name, bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w", pady=(4 if i else 0, 0))
+        for b in _big_boards(market.dedupe_boards(boards), min_amt)[:n]:
+            _board_row(pet, body, b, UP_FG if i == 0 else DOWN_FG, flow=sort == "inflow")
 
 
 def _big_boards(boards, min_amt):
@@ -497,14 +529,24 @@ def _big_boards(boards, min_amt):
             if not isinstance(b.get("amount"), (int, float)) or b["amount"] >= min_amt]
 
 
-def _board_row(pet, box, b, color):
-    """一行板块；整行可以点，点开看这个板块的个股。"""
+def _board_row(pet, box, b, color, flow=False):
+    """一行板块；整行可以点，点开看这个板块的个股。flow=True 时资金放前面（按资金排的时候）。"""
     row = tk.Frame(box, bg=BG, cursor="hand2")
     row.pack(fill="x")
-    cells = [tk.Label(row, text=b.get("name", "")[:8], bg=BG, fg=MSG_FG, font=(FONT, 9, "underline"),
-                      width=10, anchor="w"),
-             tk.Label(row, text=fmt_pct(b.get("pct")), bg=BG, fg=color, font=(FONT, 9), width=8, anchor="w"),
-             tk.Label(row, text=fmt_inflow(b.get("inflow"), "主力"), bg=BG, fg=DETAIL_FG, font=(FONT, 8))]
+    name = tk.Label(row, text=b.get("name", "")[:8], bg=BG, fg=MSG_FG, font=(FONT, 9, "underline"),
+                    width=10, anchor="w")
+    pct = b.get("pct")
+    pct_fg = UP_FG if isinstance(pct, (int, float)) and pct > 0 else DOWN_FG if isinstance(pct, (int, float)) \
+        and pct < 0 else DETAIL_FG
+    if flow:
+        cells = [name,
+                 tk.Label(row, text=fmt_inflow(b.get("inflow")), bg=BG, fg=color, font=(FONT, 9), width=16,
+                          anchor="w"),
+                 tk.Label(row, text=fmt_pct(pct), bg=BG, fg=pct_fg, font=(FONT, 8))]
+    else:
+        cells = [name,
+                 tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 9), width=8, anchor="w"),
+                 tk.Label(row, text=fmt_inflow(b.get("inflow"), "主力"), bg=BG, fg=DETAIL_FG, font=(FONT, 8))]
     row.bind("<Button-1>", lambda e: open_members(pet, b))
     for x in cells:
         x.pack(side="left")
