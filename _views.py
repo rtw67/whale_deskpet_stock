@@ -13,6 +13,7 @@ from deskpet.card import link, panel_alive, single_panel
 from deskpet.theme import BG, DETAIL_FG, FONT, MSG_FG, TITLE_FG
 from deskpet.util import data_path, load_json, save_json
 
+import _calendar as calendar
 import _dsa as dsa
 import _fin as fin
 import _lookup as lookup
@@ -191,7 +192,7 @@ def _render_fin(pet):
 BOARD = "stock-board"
 COL_W, BOARD_GAP = 380, 16          # 每一栏的宽度、两栏中间的空隙
 LAYOUT_FILE = "stock_board_layout.json"
-DEFAULT_LAYOUT = {"left": ["index", "mine", "volume", "boards"], "right": ["market", "extremes", "alerts"]}
+DEFAULT_LAYOUT = {"left": ["index", "mine", "volume", "boards"], "right": ["market", "extremes", "alerts", "calendar"]}
 
 
 def open_board(pet, w):
@@ -620,6 +621,46 @@ def _m_alerts(pet, body, w, head, title):
                  wraplength=COL_W - 10, justify="left", anchor="w").pack(anchor="w")
 
 
+REGION_FG = {"国内": UP_FG, "美国": LINK_FG}
+
+
+def _calendar_rows(box, cal, width, most=None):
+    """本周大事：按天分组，过去的灰掉，今天的高亮。cal 是 _calendar.Calendar。
+    most：只列今天以后的前这么几件（盘面里地方小），其余提示去「日历」窗口看。"""
+    events = cal.this_week() if cal else []
+    more = 0
+    if most:
+        events = [e for e in events if e["end"] >= time.strftime("%Y-%m-%d")]
+        events, more = events[:most], max(len(events) - most, 0)
+    if not events:
+        tk.Label(box, text="还没有数据" if cal and not cal.updated else "这周没有挑出来的大事",
+                 bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
+        return
+    today = time.strftime("%Y-%m-%d")
+    day = None
+    for e in events:
+        past = e["end"] < today
+        if e["day"] != day:
+            day = e["day"]
+            tk.Label(box, text=calendar.day_name(day), bg=BG,
+                     fg=TITLE_FG if day == today else FAINT_FG if past else DETAIL_FG,
+                     font=(FONT, 8, "bold" if day == today else "normal")).pack(anchor="w", pady=(3, 0))
+        row = tk.Frame(box, bg=BG)
+        row.pack(fill="x")
+        tk.Label(row, text=e["region"], bg=BG, fg=FAINT_FG if past else REGION_FG.get(e["region"], MINE_FG),
+                 font=(FONT, 8), width=4, anchor="w").pack(side="left")
+        tk.Label(row, text=calendar.line(e), bg=BG, fg=FAINT_FG if past else MSG_FG, font=(FONT, 9),
+                 wraplength=width - 50, justify="left", anchor="w").pack(side="left")
+    if more:
+        tk.Label(box, text="…还有 %d 件，菜单「股票 → 日历」看全部" % more, bg=BG, fg=DETAIL_FG,
+                 font=(FONT, 8)).pack(anchor="w")
+
+
+def _m_calendar(pet, body, w, head, title):
+    """本周大事（周五以后连下周）：国内外重磅会议、经济数据。数据和提醒见 _calendar.py。"""
+    _calendar_rows(body, getattr(w, "calendar", None), COL_W, most=8)
+
+
 # 盘面的模块：名字 -> (标题, 画法)。加新模块 = 写一个 _m_xxx 再登记到这里
 MODULES = {
     "index": ("指数", _m_index),
@@ -629,6 +670,7 @@ MODULES = {
     "market": ("全市涨跌", _m_market),
     "extremes": ("严重异动预警（上涨）", _m_extremes),
     "alerts": ("最近的异动", _m_alerts),
+    "calendar": ("本周大事", _m_calendar),
 }
 
 
@@ -704,6 +746,41 @@ def _render_members(pet):
 
 # ---------------------------------------------------------------------- 资讯
 NEWS = "stock-news"
+
+
+CAL = "stock-calendar"
+
+
+def open_calendar(pet, cal):
+    """本周大事窗口（点日历气泡、菜单「日历」打开）。"""
+    def build(top, body, head):
+        link(head, "刷新", lambda: cal.refresh())
+        state = tk.Label(body, text="", bg=BG, fg=DETAIL_FG, font=(FONT, 8), anchor="w")
+        state.pack(fill="x", padx=10)
+        box = tk.Frame(body, bg=BG)
+        box.pack(fill="x", padx=10, pady=(0, 10))
+        win = _w[CAL] = {"box": box, "state": state, "shown": None}
+
+        def tick():
+            if win["shown"] != (cal.updated, cal.busy, cal.error):
+                _render_calendar(cal)
+
+        _every_second(top, tick)
+
+    single_panel(pet, CAL, "本周大事", build)
+    _render_calendar(cal)
+
+
+def _render_calendar(cal):
+    if not panel_alive(CAL):
+        return
+    win = _w[CAL]
+    win["shown"] = (cal.updated, cal.busy, cal.error)
+    win["state"].configure(text="东财财经日历 · %s 更新%s%s · 美国数据的时间是按惯例补的" % (
+        cal.updated or "-", " · 拉取中…" if cal.busy else "", " · 出错：%s" % cal.error if cal.error else ""))
+    _clear(win["box"])
+    tk.Frame(win["box"], bg=BG, width=LOOK_W, height=1).pack()
+    _calendar_rows(win["box"], cal, LOOK_W)
 
 
 def open_news(pet, f):

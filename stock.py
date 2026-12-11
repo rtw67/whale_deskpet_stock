@@ -116,6 +116,10 @@ desktop-pet 的 config.json 里：
 
     资讯（东财 7×24 快讯，连不上换新浪；菜单「资讯」看列表，点一条打开原文）：
     news                 true      要不要拉快讯（盘中定时拉；窗口开着时盘外也拉）
+    calendar             true      本周大事（国内外重磅会议、经济数据，东财财经日历）：盘面模块 + 菜单「日历」 + 提醒
+    calendar_at          "08:45"   工作日这个点以后说今天有什么（每周第一次说本周一览）
+    calendar_before      15        有具体时间的（美国数据等）提前几分钟再提醒；0 = 不提前提醒
+    calendar_keywords    []        白名单以外还想看的（名字里含这些词的事件也挑出来，比如 ["光伏", "英伟达"]）
     news_interval        120       多少秒拉一次
     news_important       true      标红 / 焦点的重要快讯要不要冒气泡（提到自选股的总会冒）
     news_max_alerts      2         每轮最多冒几条
@@ -127,6 +131,7 @@ desktop-pet 的 config.json 里：
 同目录下（下划线开头的，框架不当扩展加载）：
     _common.py  后台轮询底子、金额写法、界面常量、存档     _market.py  行情数据源
     _watch.py   盯盘提醒        _news.py    资讯        _shares.py  ETF 份额      _fin.py  财报
+    _calendar.py 本周大事（财经日历）
     _dsa.py     拉起 DSA / 选股、收报告、存报告           _lookup.py  「自选」窗口   _views.py  其他窗口
 
 股市有风险，DSA 的报告只是大模型写的参考，不是投资建议。
@@ -146,6 +151,7 @@ import _dsa as dsa                                         # noqa: E402
 import _fin as fin                                         # noqa: E402
 import _lookup as lookup                                   # noqa: E402
 import _news as news                                       # noqa: E402
+import _calendar as calendar                               # noqa: E402
 import _shares as shares                                   # noqa: E402
 import _strategy as strategy                               # noqa: E402
 import _views as views                                     # noqa: E402
@@ -158,7 +164,7 @@ ICONS = {"volume_breakout": "breakout", "capital_heat": "flow", "momentum_qualit
          "dual_low": "dl", "quality_value": "value", "low_volatility_quality": "lowvol",
          "blue_chip_income": "chip"}
 
-_s = {"watch": None, "news": None, "shares": None, "market": None}   # 打开 enabled 以后才建（config 改了会热加载）
+_s = {"watch": None, "news": None, "shares": None, "market": None, "calendar": None}   # 打开 enabled 以后才建（config 改了会热加载）
 
 
 def setup(pet):
@@ -179,6 +185,8 @@ def _parts(pet):
             lambda title, md, bubble: dsa.store_report(pet, {"title": title, "content": md}, bubble))
         _s["market"] = strategy.MarketRunner(
             pet, lambda title, md, bubble: dsa.store_report(pet, {"title": title, "content": md}, bubble))
+        _s["calendar"] = calendar.Calendar(pet)
+        _s["watch"].calendar = _s["calendar"]          # 盘面「本周大事」模块从盯盘这里拿
     return _s
 
 
@@ -198,6 +206,7 @@ def poll(pet, now):
     dsa.check(pet, now)
     p["watch"].tick(now)
     p["news"].tick(now)
+    p["calendar"].tick(now)
     p["shares"].tick(now)
     p["market"].tick(c, strategy.load(c, pet.log), p["watch"].quote_today())
     fin.check(pet, now)
@@ -221,6 +230,9 @@ def on_open(pet, msg):
         return False
     if msg.get("news"):
         views.open_news(pet, _parts(pet)["news"])
+        return True
+    if msg.get("calendar"):
+        views.open_calendar(pet, _parts(pet)["calendar"])
         return True
     views.open_report(pet, msg.get("file"))
     return True
@@ -267,6 +279,7 @@ def menu_items(pet):
         {"label": "盯盘", "icon": "trend", "tip": p["watch"].status()[:4], "cb": lambda: _toggle_watch(pet)},
         {"label": "盘面", "icon": "stock", "tip": "大盘板块", "cb": lambda: views.open_board(pet, p["watch"])},
         {"label": "资讯", "icon": "log", "tip": "财经快讯", "cb": lambda: views.open_news(pet, p["news"])},
+        {"label": "日历", "icon": "log", "tip": "本周大事", "cb": lambda: views.open_calendar(pet, p["calendar"])},
     ]}]
 
 
