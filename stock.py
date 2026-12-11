@@ -270,16 +270,17 @@ def menu_items(pet):
     p = _parts(pet)
     tip = "分析中" if dsa.running() else "金融"       # 悬停说明最多 4 个字
     return [{"label": "股票", "icon": "stock", "tip": tip, "sub": True, "cb": lambda: [
+        # 子菜单一页放 6 个（还要留「返回」「下一页」）：常看的放第一页，选股、盯盘开关放第二页
         {"label": "报告", "icon": "report", "tip": "分析报告", "cb": lambda: views.open_report(pet)},
         {"label": "自选", "icon": "search", "tip": "自选股", "cb": lambda: lookup.open_lookup(pet)},
-        {"label": "选股", "icon": "screen", "sub": True,
-         "tip": "选股中" if dsa.screening() or p["market"].running else "策略选股",
-         "cb": lambda: _screen_entries(pet, p)},
         {"label": "财报", "icon": "report", "tip": "财务报表", "cb": lambda: views.open_financials(pet)},
-        {"label": "盯盘", "icon": "trend", "tip": p["watch"].status()[:4], "cb": lambda: _toggle_watch(pet)},
         {"label": "盘面", "icon": "stock", "tip": "大盘板块", "cb": lambda: views.open_board(pet, p["watch"])},
         {"label": "资讯", "icon": "log", "tip": "财经快讯", "cb": lambda: views.open_news(pet, p["news"])},
         {"label": "日历", "icon": "log", "tip": "本周大事", "cb": lambda: views.open_calendar(pet, p["calendar"])},
+        {"label": "选股", "icon": "screen", "sub": True,
+         "tip": "选股中" if dsa.screening() or p["market"].running else "策略选股",
+         "cb": lambda: _screen_entries(pet, p)},
+        {"label": "盯盘", "icon": "trend", "tip": p["watch"].status()[:4], "cb": lambda: _toggle_watch(pet)},
     ]}]
 
 
