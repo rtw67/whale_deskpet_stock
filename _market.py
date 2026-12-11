@@ -1044,14 +1044,31 @@ SESSIONS_A = (("0930", "1130"), ("1300", "1500"))
 SESSIONS_HK = (("0930", "1200"), ("1300", "1600"))
 
 
+# 港股指数的东财 secid（hkHSI -> 100.HSI），从 GLOBAL 里新浪代码是 rt_hk 的那几个来
+HK_INDEX_SECID = {"hk" + sina[5:]: s for _, s, sina in GLOBAL if sina.startswith("rt_hk")}
+
+
+def minutes_code(code="", name=""):
+    """盘面上的指数 -> 能看分时的代码：A 股指数（000001 -> sh000001）、港股指数（恒生指数 -> hkHSI）；
+    日经、KOSPI、纳指期货东财和腾讯都不给分时，返回空。"""
+    for s in INDEXES:
+        if code and s.endswith("." + code):
+            return _secid_code(s)
+    for n, s, sina in GLOBAL:
+        if n == name and sina.startswith("rt_hk"):
+            return "hk" + sina[5:]
+    return ""
+
+
 def stock_minutes(proxy, code):
-    """一只股票（A 股 sh603893 / 港股 hk00883）最近一个交易日的分时 -> {"pre", "day", "mins", "src"}。
+    """一只股票 / 指数（A 股 sh603893 / sh000001，港股 hk00883 / hkHSI）最近一个交易日的分时 -> {"pre", "day", "mins", "src"}。
     盘中就是今天；休市时是上一个交易日（两家接口都这样给）。mins: [(HHMM, 价格, 这一分钟的成交额)]。
     东财 trends2（港股市场代码 116）-> 腾讯 minute/query（给的是累计成交额，拆回每分钟）。"""
     hk = code.startswith("hk")
     end = "1600" if hk else "1500"
     try:
-        q = urllib.parse.urlencode({"secid": ("116." if hk else "1." if code.startswith("sh") else "0.") + code[2:],
+        q = urllib.parse.urlencode({"secid": HK_INDEX_SECID.get(code) or
+                                    ("116." if hk else "1." if code.startswith("sh") else "0.") + code[2:],
                                     "ndays": 1, "fields1": "f1,f2,f8", "fields2": "f51,f53,f57", "iscr": 0})
         d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/trends2/get?" + q, proxy,
                                           timeout=10, retry=False))

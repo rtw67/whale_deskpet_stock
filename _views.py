@@ -375,13 +375,17 @@ IDX_SHORT = {"上证指数": "上证", "深证成指": "深成", "创业板指":
              "韩国KOSPI": "KOSPI"}
 
 
-def _quote_grid(body, items):
-    """一行两个的行情格子：[(名称, 现价, 涨跌幅, 灰着)]。指数、外盘用。"""
-    for k, (name, price, pct, faint) in enumerate(items):
+def _quote_grid(pet, body, items):
+    """一行两个的行情格子：[(名称, 现价, 涨跌幅, 灰着, 分时代码)]。指数、外盘用；有分时代码的名称带下划线，点开看分时。"""
+    for k, (name, price, pct, faint, code) in enumerate(items):
         r, c = divmod(k, 2)
         color = FAINT_FG if faint else UP_FG if (pct or 0) >= 0 else DOWN_FG
-        tk.Label(body, text=IDX_SHORT.get(name, name), bg=BG, fg=FAINT_FG if faint else MSG_FG, font=(FONT, 9),
-                 width=7, anchor="w").grid(row=r, column=c * 3, sticky="w", padx=(10 if c else 0, 0))
+        x = tk.Label(body, text=IDX_SHORT.get(name, name), bg=BG, fg=FAINT_FG if faint else MSG_FG,
+                     font=(FONT, 9, "underline") if code else (FONT, 9), width=7, anchor="w")
+        x.grid(row=r, column=c * 3, sticky="w", padx=(10 if c else 0, 0))
+        if code:
+            x.configure(cursor="hand2")
+            x.bind("<Button-1>", lambda e, code=code, name=name: open_minutes(pet, code, name))
         tk.Label(body, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
                  font=(FONT, 9), width=8, anchor="w").grid(row=r, column=c * 3 + 1, sticky="w")
         tk.Label(body, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 9), width=7,
@@ -389,23 +393,25 @@ def _quote_grid(body, items):
 
 
 def _m_index(pet, body, w, head, title):
-    """指数：点位、涨跌幅，一行两个（涨跌家数不按指数看，有全市涨跌模块）。"""
+    """指数：点位、涨跌幅，一行两个（涨跌家数不按指数看，有全市涨跌模块）。点名称看分时。"""
     if not w.idx:
         tk.Label(body, text="还没有数据：开盘后会自动盯，也可以点「刷新」", bg=BG, fg=DETAIL_FG,
                  font=(FONT, 8), wraplength=COL_W, justify="left").pack(anchor="w")
         return
-    _quote_grid(body, [(i.get("name", ""), i.get("price"), i.get("pct"), False) for i in w.idx])
+    _quote_grid(pet, body, [(i.get("name", ""), i.get("price"), i.get("pct"), False,
+                             market.minutes_code(code=i.get("code") or "")) for i in w.idx])
 
 
 def _m_world(pet, body, w, head, title):
-    """外盘：恒生、恒生科技、日经、KOSPI、纳指期货，一行两个。不是今天的行情（休市 / 还没开）灰着显示。"""
+    """外盘：恒生、恒生科技、日经、KOSPI、纳指期货，一行两个。不是今天的行情（休市 / 还没开）灰着显示。
+    恒生、恒生科技点名称看分时（另外三个没有分时数据）。"""
     if not w.world:
         tk.Label(body, text="还没有数据，点「刷新」拉一次", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
         return
     today = time.strftime("%Y-%m-%d")
-    _quote_grid(body, [(i["name"], i.get("price"), i.get("pct"),
-                        not i.get("at") or time.strftime("%Y-%m-%d", time.localtime(i["at"])) != today)
-                       for i in w.world])
+    _quote_grid(pet, body, [(i["name"], i.get("price"), i.get("pct"),
+                             not i.get("at") or time.strftime("%Y-%m-%d", time.localtime(i["at"])) != today,
+                             market.minutes_code(name=i["name"])) for i in w.world])
 
 
 def _m_mine(pet, body, w, head, title):
@@ -429,7 +435,8 @@ def _m_mine(pet, body, w, head, title):
         row.pack(fill="x")
         rows.append(row)
         color = UP_FG if (pct or 0) > 0 else DOWN_FG if (pct or 0) < 0 else MSG_FG
-        tk.Label(row, text=name[:6], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8, anchor="w").pack(side="left")
+        tk.Label(row, text=name[:6], bg=BG, fg=MSG_FG, font=(FONT, 9, "underline"), width=8, anchor="w",
+                 cursor="hand2").pack(side="left")
         tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
                  font=(FONT, 9), width=8, anchor="w").pack(side="left")
         tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 9), width=8, anchor="w").pack(side="left")
