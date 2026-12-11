@@ -142,6 +142,7 @@ desktop-pet 的 config.json 里：
 
 import os
 import sys
+import time
 from datetime import datetime, timedelta
 
 from deskpet.util import data_path, load_json, save_json
@@ -160,7 +161,7 @@ import _shares as shares                                   # noqa: E402
 import _strategy as strategy                               # noqa: E402
 import _views as views                                     # noqa: E402
 import _watch as watch                                     # noqa: E402
-from _common import NAME, load_state                       # noqa: E402
+from _common import BIG, NAME, SHORT, fmt_amount, load_state  # noqa: E402
 
 # 选股策略的菜单图标：策略名 -> icons/menu_<名字>.png
 ICONS = {"volume_breakout": "breakout", "capital_heat": "flow", "momentum_quality": "trend",
@@ -345,32 +346,176 @@ def _chat_analyze(pet, text):
     if dsa.running():
         return "DSA 正在分析别的，等它跑完再来～"
     ok = dsa.run_now(pet, "聊天", extra=["--stocks", code], said="好，分析%s去了，几分钟后出报告～" % name)
-    return "开始分析 %s(%s)，几分钟后出报告" % (name, code) if ok else "没跑起来，看日志"
+    return "开始分析 %s(%s)，几分钟后出报告（出来了会冒气泡）" % (name, code) if ok else "没跑起来，看日志"
 
 
-def _chat_factor(pet, text):
+def _proxy(pet):
+    return pet.ext_cfg(NAME).get("proxy") or ""
+
+
+def _chat_quote(pet, text):
+    """后台线程：一只票的现价、因子分、最近的 DSA 结论。"""
     code, name = _resolve(pet, text)
-    a = market.a_share(code or "")
-    if not a or a.startswith("bj"):
-        return "「%s」不是沪深 A 股，没有因子分" % text
-    got = factor.describe(a[2:])
-    if got:
-        return "%s(%s)：%s" % (name, a[2:], got)
+    if not code:
+        return "没找到「%s」这只股票" % text
+    mine = code.lower() in {m.lower() for m in dsa.watchlist(pet.ext_cfg(NAME))}
+    out = ["%s(%s)%s" % (name, code, "（自选）" if mine else "（不在自选里）")]
+    try:
+        q = market.fetch_stock_quotes(_proxy(pet), [code]).get(market.quote_code(code)) or {}
+    except OSError as exc:
+        q = {}
+        out.append("行情拉不到：%s" % exc)
+    if q.get("price") is not None:
+        out.append("现价 %s，今天 %+.2f%%，成交额 %s%s" % (
+            q["price"], q.get("pct") or 0, fmt_amount(q.get("amount"), SHORT),
+            "，量比 %.2f" % q["ratio"] if q.get("ratio") else ""))
+    a = market.a_share(code)
+    if a and not a.startswith("bj"):
+        f = factor.describe(a[2:])
+        if not f:
+            try:
+                f = factor.describe(a[2:], factor.score_one(_proxy(pet), a[2:]))
+            except OSError as exc:
+                f = "因子分算不出来：%s" % exc
+        out.append(f)
+    else:
+        out.append("港股 / 北交所没有因子分")
+    v = dsa.stock_views().get(code.lower())
+    out.append("DSA %s：%s；%s；空仓：%s；持仓：%s" % (v["day"], v["verdict"], v["decision"], v["empty"], v["hold"])
+               if v else "最近 10 天没有 DSA 分析（可以用「股票分析」跑一次）")
+    return "\n".join(out)
 
-    def done(res, exc):
-        if exc is not None:
-            pet.say("%s 的因子分没算出来：%s" % (name, str(exc)[:40]), 6)
-        else:
-            pet.say("%s(%s)：%s" % (name, a[2:], factor.describe(a[2:], res)), 10)
-    pet.run_bg(lambda: factor.score_one(pet.ext_cfg(NAME).get("proxy") or "", a[2:]), done)
-    return "%s 不在 A500 里，现拉日 K 对照着算，等几秒" % name
+
+def _chat_minutes(pet, text):
+    """后台线程：最近一个交易日分时的摘要（开盘、高低点、均价线、每半小时的价）。"""
+    code, name = _resolve(pet, text)
+    qc = market.quote_code(code or "")
+    if not qc:
+        return "没找到「%s」，或者不是 A 股 / 港股" % text
+    d = market.stock_minutes(_proxy(pet), qc)
+    mins, pre = d["mins"], d.get("pre") or d["mins"][0][1]
+    prices = [p for _, p, _ in mins]
+    amt = sum(a for _, _, a in mins)
+    vwap = sum(p * a for _, p, a in mins) / amt if amt else prices[-1]
+    hi = max(mins, key=lambda m: m[1])
+    lo = min(mins, key=lambda m: m[1])
+
+    def pct(p):
+        return (p / pre - 1) * 100
+    marks = [m for m in mins if m[0][2:] in ("00", "30")]
+    return ("%s(%s) %s 分时（%s）：昨收 %.2f，开盘 %.2f（%+.2f%%），最高 %.2f（%s，%+.2f%%），最低 %.2f（%s，%+.2f%%），"
+            "最新 %.2f（%+.2f%%），分时均价 %.2f（最新比均价 %+.2f%%），成交额 %s\n半点价格：%s" % (
+                name, code, d.get("day", ""), d.get("src", ""), pre, prices[0], pct(prices[0]), hi[1], hi[0], pct(hi[1]),
+                lo[1], lo[0], pct(lo[1]), prices[-1], pct(prices[-1]), vwap, (prices[-1] / vwap - 1) * 100,
+                fmt_amount(amt, SHORT), "、".join("%s %.2f" % (m[0], m[1]) for m in marks)))
+
+
+def _chat_open_minutes(pet, text):
+    code, name = _resolve(pet, text)
+    qc = market.quote_code(code or "")
+    if not qc:
+        return "没找到「%s」，或者不是 A 股 / 港股" % text
+    views.open_minutes(pet, qc, name)
+    return "打开了 %s 的分时窗口" % name
+
+
+def _chat_market(pet):
+    """后台线程：大盘。盘中盯盘缓存够新就用缓存，不然现拉（指数、外盘、领涨领跌板块、涨跌家数）。"""
+    w, proxy = _s["watch"], _proxy(pet)
+    fresh = w is not None and w.idx and time.time() - max(i.get("at") or 0 for i in w.idx) < 600
+    if fresh:
+        idx, world, up, low, stats, vol = w.idx, w.world, w.boards, w.low_boards, w.market, w.volume
+    else:
+        idx, _ = market.fetch_indexes(proxy)
+        got = {}
+        for key, get in (("world", lambda: market.fetch_global(proxy)[0]),
+                         ("up", lambda: market.fetch_boards(proxy, 5, True)[0]),
+                         ("low", lambda: market.fetch_boards(proxy, 5, False)[0]),
+                         ("stats", lambda: market.fetch_market_stats(proxy))):
+            try:
+                got[key] = get()
+            except OSError:
+                pass
+        world, up, low, stats, vol = got.get("world"), got.get("up"), got.get("low"), got.get("stats"), None
+    day = time.strftime("%m-%d %H:%M", time.localtime(max(i.get("at") or 0 for i in idx))) if idx else ""
+    out = ["指数（%s）：" % day + "，".join("%s %s %+.2f%%" % (i.get("name"), i.get("price"), i.get("pct") or 0)
+                                      for i in idx)]
+    amt = sum(i.get("amount") or 0 for i in idx if i.get("code") in ("000001", "399001"))
+    if vol and vol.get("now"):
+        out.append("两市成交额 %s%s%s" % (fmt_amount(vol["now"], BIG),
+                                      "，预计全天 %s" % fmt_amount(vol["pred"], BIG) if vol.get("pred") else "",
+                                      "，比昨天同时 %+.0f%%" % vol["vs"] if isinstance(vol.get("vs"), (int, float)) else ""))
+    elif amt:
+        out.append("两市成交额 %s" % fmt_amount(amt, BIG))
+    if world:
+        out.append("外盘：" + "，".join("%s %+.2f%%" % (i["name"], i.get("pct") or 0) for i in world))
+    if stats:
+        out.append("涨 %s 家、跌 %s 家，涨停 %s、跌停 %s" % (stats.get("up"), stats.get("down"), stats.get("limit_up"),
+                                                   stats.get("limit_down")))
+    if up:
+        out.append("领涨板块：" + "，".join("%s %+.2f%%" % (b["name"], b.get("pct") or 0) for b in up[:5]))
+    if low:
+        out.append("领跌板块：" + "，".join("%s %+.2f%%" % (b["name"], b.get("pct") or 0) for b in low[:5]))
+    return "\n".join(out)
+
+
+def _chat_news(pet, text):
+    """后台线程：最近快讯里含关键词的（关键词空 / 「最新」= 最近的）。资讯没在拉（盘后刚启动）就现拉 100 条。"""
+    feed = _s["news"]
+    items = list(feed.items) if feed is not None else []
+    if not items:
+        items, _ = news.fetch_news(_proxy(pet), 100)
+    key = text.strip()
+    if key and key not in ("最新", "全部", "-"):
+        items = [it for it in items if key in it["title"] + it["text"]]
+    if not items:
+        return "最近的快讯里没有「%s」相关的（快讯只留最近一两百条）" % key
+    return "\n".join("%s %s" % (it["time"][5:16], (it["title"] or it["text"])[:80]) for it in items[:8])
+
+
+def _chat_toggle(pet, text, add):
+    code, name = _resolve(pet, text)
+    if not code:
+        return "没找到「%s」这只股票" % text
+    lookup.toggle(pet, code, add)
+    return "%s %s(%s)" % ("加进自选：" if add else "移出自选：", name, code)
+
+
+def chat_help(pet):
+    if not pet.ext_cfg(NAME).get("enabled"):
+        return None
+    return (
+        "- 股票（右键「股票」）：报告 = DSA 写的个股分析（每个交易日 15:40 自动跑到期的自选，「自选」窗口里点「分析」手动跑）；"
+        "自选 = 搜股票、加减自选、拖到 每日 / 每周 / 每月 分级；财报 = 业绩预告和财报亮点；"
+        "盘面 = 指数、外盘、自选涨跌、量能、板块（涨幅 / 资金切换）、全市涨跌、严重异动、最近异动、本周大事，"
+        "带下划线的名称点一下看分时；资讯 = 7×24 快讯；日历 = 本周国内外重磅会议和数据；选股 = 因子打分和技术形态筛选；盯盘 = 开关盘中提醒。\n"
+        "- 盯盘提醒：指数跨过整数关口、5 分钟急涨急跌、板块异动、自选急涨急跌和放量、国家队 ETF 放量、严重异常波动预警、"
+        "做 T 提示（9:45~14:55，自选离分时均价线远了（阈值按最近 10 天振幅定）又开始掉头，还要同时满足：大盘没有同向走"
+        "（偏离是个股自己的）、到了关键位（昨天高低点、20 日高低点、20 日线）或分时 MACD 背离、高抛在 5 日线上方 / 低吸在下方、"
+        "当天不是单边行情；"
+        "回测约 71% 成功、一只票一个多月一次；提示后回到均价提示接回，没回来 14:50 提示尾盘做回来）。\n"
+        "- 因子分：每个交易日 14:40 给自选在 A500 里按 8 个量价因子排 1~10 档；1 档 = 避雷（近期过热，"
+        "回测之后两周平均跑输约 1%，十年每年都成立），其他档位差别不大。研究结论：经典技术形态（突破、金叉、放量）"
+        "回测跑不赢平均，择时（均线、量能、RSRS 等）不稳定，所以不出全市场买入提示。\n"
+        "- 都是参考，不是投资建议。")
 
 
 def chat_actions(pet):
     if not pet.ext_cfg(NAME).get("enabled"):
         return []
-    return [{"tag": "股票分析", "run": lambda t: _chat_analyze(pet, t),
-             "desc": "让 DSA 分析一只股票（写代码或名称，一次一只）。用户问的票没有最近的分析时用；"
-                     "要几分钟、花模型调用，先问他要不要"},
-            {"tag": "因子分", "run": lambda t: _chat_factor(pet, t),
-             "desc": "查一只沪深 A 股的因子分（写代码或名称）。上面没列的票用；结果直接显示给用户"}]
+    return [
+        {"tag": "行情", "bg": True, "run": lambda t: _chat_quote(pet, t),
+         "desc": "查一只股票（代码或名称）：现价涨跌、因子分、最近的 DSA 结论和建议。用户问某只能不能买时先查它"},
+        {"tag": "分时", "bg": True, "run": lambda t: _chat_minutes(pet, t),
+         "desc": "一只股票最近一个交易日的分时摘要（开盘、高低点和时间、分时均价、半点价格），看日内走势用"},
+        {"tag": "看分时", "run": lambda t: _chat_open_minutes(pet, t),
+         "desc": "给用户打开一只股票的分时图窗口"},
+        {"tag": "大盘", "bg": True, "run": lambda t: _chat_market(pet),
+         "desc": "现在的大盘：指数、外盘、成交额、涨跌家数、领涨领跌板块（参数随便写）"},
+        {"tag": "资讯", "bg": True, "run": lambda t: _chat_news(pet, t),
+         "desc": "最近快讯里搜关键词（写「最新」看最近的）"},
+        {"tag": "加自选", "run": lambda t: _chat_toggle(pet, t, True), "desc": "把一只股票加进自选"},
+        {"tag": "删自选", "run": lambda t: _chat_toggle(pet, t, False), "desc": "把一只股票移出自选（先问用户）"},
+        {"tag": "股票分析", "run": lambda t: _chat_analyze(pet, t),
+         "desc": "让 DSA 分析一只股票（一次一只）：要几分钟、花模型调用，先问用户；报告出来后自选数据里就有了"},
+    ]
