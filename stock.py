@@ -5,7 +5,7 @@
     - DSA 分析完用「自定义 Webhook」把报告 POST 给这个扩展（只听 127.0.0.1），
       她冒个气泡「今天的分析出来了：买入 0 观望 2 卖出 1」，点开看完整报告
     - 报告存在桌宠的 data/stock_reports/ 下，右键「股票」→「报告」看最近一份
-    - 聊天时她知道今天的分析结论（chat_context）
+    - 聊天时她看得到每只自选最近的分析结论、因子分（chat_context），买之前问她；她还能帮你查因子分、跑分析（chat_actions）
 
 不是桌宠框架的一部分：放在桌宠项目外面，用 extension_dirs 加载——
 desktop-pet 的 config.json 里：
@@ -97,9 +97,10 @@ desktop-pet 的 config.json 里：
     screen_universe      "all"     选股范围：A500 / 沪深300 / 中证500 / 中证800 / 中证1000 / 上证50 / 指数代码 / all。
                                    自定的全市场策略和 DSA 的选股都只在这些成分股里选（不看小盘股就填 A500）；
                                    成分股从中证指数官网拉，存在 data/stock_universe_<指数>.json，一周更新一次
-    screen_at            "14:40"   每个交易日这个点出「今日关注」：选股范围（all 按 A500）按 8 个量价因子打分，
-                                   列出避雷（最差 10%，之后两周平均跑输约 1%）、稳健池（前 50，少换手），
-                                   自选股掉进避雷冒气泡；盘面自选后面显示因子分（1~10 档）。空字符串 = 不自动跑。
+    screen_at            "14:40"   每个交易日这个点给自选股打因子分（在选股范围里排位，all 按 A500；8 个量价因子，
+                                   1~10 档）：自选掉进避雷（最差 10%，回测之后两周平均跑输约 1%）才冒气泡，
+                                   其他时候安静存一份报告；盘面自选后面显示因子分；聊天时她拿它给建议。
+                                   不出全市场买入提示（回测里没有够强的买入信号）。空字符串 = 不自动跑。
                                    回测和因子说明见 _factor.py
     strategy_dirs        []        自己写的策略放哪些目录（内置的在扩展的 strategies/ 里）
     strategies           {}        开关某条策略：{"rsi": false}
@@ -140,9 +141,8 @@ desktop-pet 的 config.json 里：
 """
 
 import os
-import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from deskpet.util import data_path, load_json, save_json
 
@@ -150,8 +150,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:                                   # 同目录的 _xxx.py（下划线开头，框架不当扩展加载）
     sys.path.insert(0, HERE)
 import _dsa as dsa                                         # noqa: E402
+import _factor as factor                                   # noqa: E402
 import _fin as fin                                         # noqa: E402
 import _lookup as lookup                                   # noqa: E402
+import _market as market                                   # noqa: E402
 import _news as news                                       # noqa: E402
 import _calendar as calendar                               # noqa: E402
 import _shares as shares                                   # noqa: E402
@@ -252,7 +254,7 @@ def _toggle_watch(pet):
 
 
 def _screen_entries(pet, p):
-    """「选股」子菜单：「关注」（今日关注：因子打分出避雷 + 稳健池，_factor.py）、「技术」（自定策略里能全市场跑的，
+    """「选股」子菜单：「关注」（今日关注：给自选打因子分，_factor.py）、「技术」（自定策略里能全市场跑的，
     strategies/*.py，SCOPE 含 market，MENU = False 的不列）、DSA 自带的。都只在 screen_universe 的范围里选。"""
     c = pet.ext_cfg(NAME)
     mods = [m for m in strategy.load(c, pet.log) if "market" in strategy.scopes(m)]
@@ -286,27 +288,89 @@ def menu_items(pet):
     ]}]
 
 
+CHAT_GUIDE = (
+    "- 股票：用户买卖之前会来问你。照下面的数据给具体建议（能不能买、什么价位、怎么设止损），说清依据和风险；"
+    "数据里没有的别编，分析太旧（3 天以上）或没分析过就提醒他、问他要不要现在跑一次。都是参考，不是投资建议。\n"
+    "  怎么看：DSA = 大模型按技术面、消息面写的个股分析；因子分 = 在 A500 里按 8 个量价因子排的 1~10 档，"
+    "1 档是避雷（近期过热，回测之后两周平均跑输同类约 1%，十年每年都成立，买前要劝他等等），"
+    "2~10 档之间差别不大，高分不代表会涨。")
+
+
+def _chat_stock_line(code, view, fac, quote):
+    name = (view or {}).get("name") or (quote or {}).get("name") or code
+    parts = ["%s(%s)" % (name, code)]
+    if quote and quote.get("pct") is not None:
+        parts[0] += " 今天 %+.2f%% 现价 %s" % (quote["pct"], quote.get("price"))
+    if view:
+        parts.append("DSA %s：%s；%s；空仓：%s；持仓：%s" % (
+            view["day"][5:], view["verdict"], view["decision"][:60], view["empty"][:90], view["hold"][:90]))
+    else:
+        parts.append("最近 10 天没有 DSA 分析")
+    if fac:
+        parts.append(fac)
+    return "  - " + "｜".join(parts)
+
+
 def chat_context(pet):
-    """聊天时告诉她今天的结论。DSA 一次推两份（个股的决策仪表盘、大盘复盘），挑今天带买卖统计的那份。"""
-    if not pet.ext_cfg(NAME).get("enabled"):
+    """聊天时给她看自选股的分析数据：每只最近一次 DSA 分析（结论、一句话决策、空仓 / 持仓建议）、因子分、今天涨跌；
+    最近 3 天聊天时让她分析过的非自选股也带上。她照这些回答「能不能买」。"""
+    c = pet.ext_cfg(NAME)
+    if not c.get("enabled"):
         return None
-    today = datetime.now().strftime("%Y-%m-%d")
-    for name in dsa.report_files():
-        if not name.startswith(today):
-            break
-        try:
-            with open(dsa.report_path(name), encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            continue
-        s = dsa.summary_of(text)
-        if not s:
-            continue
-        lines = [ln.strip().replace("**", "") for ln in text.splitlines()
-                 if re.search(r"评分\s*\d+", ln)][:8]
-        out = "- 今天的自选股分析（DSA，大模型写的参考，不是投资建议）：买入 %d、观望 %d、卖出 %d" % (
-            s["buy"], s["hold"], s["sell"])
-        if lines:
-            out += "\n  " + "\n  ".join(ln[:80] for ln in lines)
-        return out
-    return None
+    views = dsa.stock_views()
+    w = _s["watch"]
+    mine = [code.lower() for code in dsa.watchlist(c)]
+    recent = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
+    others = [k for k, v in views.items() if k not in mine and v["day"] >= recent]
+    lines = [CHAT_GUIDE, "  自选："]
+    for code in mine + others:
+        if others and code == others[0]:
+            lines.append("  最近问过的（不在自选里）：")
+        q = (w.stocks.get(market.quote_code(code) or "") if w else None) or {}
+        a = market.a_share(code)
+        lines.append(_chat_stock_line(code, views.get(code), factor.describe(a[2:]) if a else "", q))
+    return "\n".join(lines)
+
+
+def _resolve(pet, text):
+    """聊天里写的代码或名称 -> (DSA 写法的代码, 名称)，找不到返回 (None, None)。"""
+    rows = lookup.search(pet.ext_cfg(NAME), text.strip(), 1)
+    return (lookup.list_code(rows[0]), rows[0][2]) if rows else (None, None)
+
+
+def _chat_analyze(pet, text):
+    code, name = _resolve(pet, text)
+    if not code:
+        return "没找到「%s」这只股票" % text
+    if dsa.running():
+        return "DSA 正在分析别的，等它跑完再来～"
+    ok = dsa.run_now(pet, "聊天", extra=["--stocks", code], said="好，分析%s去了，几分钟后出报告～" % name)
+    return "开始分析 %s(%s)，几分钟后出报告" % (name, code) if ok else "没跑起来，看日志"
+
+
+def _chat_factor(pet, text):
+    code, name = _resolve(pet, text)
+    a = market.a_share(code or "")
+    if not a or a.startswith("bj"):
+        return "「%s」不是沪深 A 股，没有因子分" % text
+    got = factor.describe(a[2:])
+    if got:
+        return "%s(%s)：%s" % (name, a[2:], got)
+
+    def done(res, exc):
+        if exc is not None:
+            pet.say("%s 的因子分没算出来：%s" % (name, str(exc)[:40]), 6)
+        else:
+            pet.say("%s(%s)：%s" % (name, a[2:], factor.describe(a[2:], res)), 10)
+    pet.run_bg(lambda: factor.score_one(pet.ext_cfg(NAME).get("proxy") or "", a[2:]), done)
+    return "%s 不在 A500 里，现拉日 K 对照着算，等几秒" % name
+
+
+def chat_actions(pet):
+    if not pet.ext_cfg(NAME).get("enabled"):
+        return []
+    return [{"tag": "股票分析", "run": lambda t: _chat_analyze(pet, t),
+             "desc": "让 DSA 分析一只股票（写代码或名称，一次一只）。用户问的票没有最近的分析时用；"
+                     "要几分钟、花模型调用，先问他要不要"},
+            {"tag": "因子分", "run": lambda t: _chat_factor(pet, t),
+             "desc": "查一只沪深 A 股的因子分（写代码或名称）。上面没列的票用；结果直接显示给用户"}]

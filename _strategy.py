@@ -27,7 +27,7 @@
     MAX_CHECK = 200                 # 可选：最多精算几只（默认 200）
     MENU = False                    # 可选：不进「选股 → 技术」菜单
 
-「今日关注」不用这些策略，是量价因子打分（避雷 + 稳健池，见 _factor.py）。回测里这类技术形态信号
+「今日关注」不用这些策略，是给自选股打量价因子分（见 _factor.py）。回测里这类技术形态信号
 （突破新高、放量、金叉、多头排列）选出来的恰好是之后跑输的「过热」票，全市场选股只当看形态的工具用。
 
 什么时候跑（盯自选）：按 K 线周期——30m 每半小时（10:00 … 14:30，14:50 再来一次）、day 每天 14:50、
@@ -389,7 +389,7 @@ class MarketRunner:
         self.pet.run_bg(lambda: run_market(proxy, mod, self.pet.log, scope), done)
 
     def run_daily(self, cfg, said=True):
-        """今日关注：量价因子打分，出避雷 + 稳健池（见 _factor.py）。"""
+        """今日关注：给自选股打量价因子分，掉进避雷区才冒气泡（见 _factor.py）。"""
         if self.running:
             if said:
                 self.pet.say("「%s」还在跑，等它跑完～" % self.running, 3, fun=True)
@@ -397,7 +397,7 @@ class MarketRunner:
         self.running = "今日关注"
         scope = cfg.get("screen_universe", "all")
         if said:
-            self.pet.say("好，给%s打打分～" % ("A500" if scope == "all" else scope), 3, fun=True)
+            self.pet.say("好，给自选打打分～", 3, fun=True)
         self.pet.log("选股：今日关注（因子打分，%s）" % scope)
 
         def done(res, exc):
@@ -407,7 +407,10 @@ class MarketRunner:
                 if said:
                     self.pet.say("今日关注没跑成…（%s）" % str(exc)[:40], 5)
                 return
-            self.report(*factor.report(res))
+            head, md, bubble = factor.report(res)
+            if not bubble and said:                    # 菜单里手动点的：没事也说一声
+                bubble = "今日关注：自选里没有过热的～\n点我看因子分"
+            self.report(head, md, bubble)
         self.pet.run_bg(lambda: factor.run(cfg.get("proxy") or "", scope, self.watchlist(), self.pet.log), done)
 
     def tick(self, cfg, mods, quote_today):

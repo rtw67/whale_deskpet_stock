@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from deskpet.util import data_path
@@ -457,8 +457,43 @@ def report_files():
         return []
 
 
+def _cell(section, pattern):
+    m = re.search(pattern, section)
+    return re.sub(r"\s+", " ", m.group(1)).strip().replace("**", "") if m else ""
+
+
+def stock_views(days=10):
+    """最近 days 天 DSA 报告里每只票最新的那次分析（聊天时给她看）。
+    -> {代码小写（603893 / hk01171）: {"day", "name", "verdict"（观望 | 评分 64 | 看多）, "decision"（一句话决策）,
+    "empty"（空仓者建议）, "hold"（持仓者建议）}}"""
+    out = {}
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    for name in report_files():
+        if name[:10] < cutoff:
+            break
+        try:
+            with open(report_path(name), encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        verdicts = {code.lower(): (nm, rest.strip()) for nm, code, rest in
+                    re.findall(r"\*\*([^*\n]+?)\((\w+)\)\*\*:\s*([^\n]+)", text)}
+        for sec in re.split(r"\n## ", text)[1:]:
+            m = re.match(r"[^\n]*?([^\s(（]+)\s*[(（](\w+)[)）]\s*\n", sec)
+            if not m or m.group(2).lower() in out:
+                continue
+            code = m.group(2).lower()
+            out[code] = {"day": name[:10], "name": m.group(1),
+                         "verdict": verdicts.get(code, ("", ""))[1],
+                         "decision": _cell(sec, r"一句话决策\**[:：]\s*([^\n]+)"),
+                         "empty": _cell(sec, r"空仓者\**\s*\|\s*([^|\n]+)"),
+                         "hold": _cell(sec, r"持仓者\**\s*\|\s*([^|\n]+)")}
+    return out
+
+
 def store_report(pet, body, bubble=None):
-    """存一份报告、冒气泡（点开看这份）。bubble 不给就按 DSA 推来的日报写（「股票分析出来啦」+ 买卖统计）。"""
+    """存一份报告、冒气泡（点开看这份）。bubble 不给就按 DSA 推来的日报写（「股票分析出来啦」+ 买卖统计）；
+    给空字符串就只存不冒。"""
     title, text = _text_of(body)
     os.makedirs(data_path(REPORT_DIR), exist_ok=True)
     now = datetime.now()
@@ -477,5 +512,6 @@ def store_report(pet, body, bubble=None):
         head = "股票分析出来啦～" if "复盘" not in title else "大盘复盘出来啦～"
         line = "\n买入 %d · 观望 %d · 卖出 %d" % (s["buy"], s["hold"], s["sell"]) if s else ""
         bubble = head + line + "\n点我看报告"
-    pet.post(bubble, NAME, {"file": name})
+    if bubble:
+        pet.post(bubble, NAME, {"file": name})
     return name

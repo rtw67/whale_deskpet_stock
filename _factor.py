@@ -1,16 +1,12 @@
 # -*- coding: utf-8 -*-
-"""量价因子打分：今日关注（稳健池）+ 避雷。
+"""量价因子打分：给自选股打「过热」分，掉进避雷区就提醒；聊天时她拿这个分给买入建议。
 
 回测（全 A 2017~2026 的日 K，A 股量价因子的老结论在这十年每一年都成立）：
-最近涨得猛、有大阳线、放量、量价同步、波动大、上影线多的票（「过热」），之后两周平均跑输同池等权约 1%；
-这些因子挑「该躲的」很准，挑「该买的」很弱——综合分最好的那批只比平均好一点，换手一高成本就吃光了。
-所以这里出两样东西：
-- 避雷：选股范围里综合分最差的 10%。自选股掉进去冒气泡。
-- 稳健池：综合分前 POOL_N 只，昨天在池里、今天还在前 70% 的留着不换。回测（大盘 800，每 10 天调仓，扣成本）：
-  年化 2017~2021 +5.0%、2022~2026 +3.9%，同期大盘股等权 -0.3%、-10.2%；最大回撤 -26% 对 -46%。
-  偏防守：大盘跌的年份也亏（2018 -16%、2022 -10%），涨得猛的年份会落后（2021 +2% 对 +12%、2025 +9% 对 +26%）。
-  前排单看只比平均好一点，好处主要来自躲开过热票和少换手；只作参考。
-择时（均线、宽度、量能、RSRS、波动率目标等，2017~2021 选参数、2022 后验证）没有稳定有效的，叠在稳健池上反而变差，没加。
+最近涨得猛、有大阳线、放量、量价同步、波动大、上影线多的票（「过热」），之后两周平均跑输同池等权约 1%——**避雷可信**。
+反过来挑「该买的」很弱：综合分前 10% 每 10 天只比平均好约 0.3%，越往顶端越不稳（前 2% 只好 0.07%，一半年份为负），
+所以不出全市场的买入提示。少换手地拿前排（每 10 天调仓，已持有的还在前 70% 就不换）回测年化 2017~2021 +5.0%、
+2022~2026 +3.9%，同期大盘股等权 -0.3%、-10.2%，但偏防守、大涨年份会落后，只当背景知识。
+择时（均线、宽度、量能、RSRS、波动率目标等，2017~2021 选参数、2022 后验证）没有稳定有效的，没加。
 
 八个因子（都用最近的日 K 算；方向：-1 = 越小越好）：
     ivol20      -1  特质波动：日收益扣掉大盘（池子等权）部分后，20 日标准差
@@ -36,10 +32,8 @@ FACTORS = (("ivol20", -1, "波动大"), ("pvcorr20", -1, "量价同步"), ("max2
            ("intraday20", -1, "日内拉升多"), ("mom20", -1, "近期涨多"), ("amt5_60", -1, "放量"),
            ("ushadow20", -1, "上影线多"), ("overnight20", 1, "隔夜弱"))
 BARS = 90                     # 每只拉多少根日 K（ivol 要 60 日 beta + 20 日残差）
-POOL_N = 50                   # 稳健池多少只
-KEEP = 0.7                    # 昨天在池里的，综合分还在前 70% 就留着
 AVOID = 0.1                   # 最差的 10% 算避雷
-FILE = "stock_factor.json"    # 最近一次打分（盘面显示自选的因子分、稳健池留谁）
+FILE = "stock_factor.json"    # 最近一次打分（盘面显示自选的因子分、聊天时查）
 
 
 # ---------------------------------------------------------------------- 计算
@@ -97,28 +91,36 @@ def _pct(sorted_vals, x):
     return (lo + hi) / 2.0 / len(sorted_vals)
 
 
+def _good(f, dist):
+    """每个因子在池子分布里的「好」分位（0~1，方向已经乘进去）。"""
+    return {k: (_pct(dist[k], f[k]) if s > 0 else 1 - _pct(dist[k], f[k])) for k, s, _ in FACTORS}
+
+
+def _grade(good, ref):
+    """-> {"p": 综合分位 0~1, "d": 档 1~10, "bad": [拖分最多的至多 3 个因子说明]}"""
+    p = _pct(ref, sum(good.values()))
+    bad = [label for k, _, label in sorted(FACTORS, key=lambda x: good[x[0]]) if good[k] <= 0.2][:3]
+    return {"p": round(p, 4), "d": min(10, int(p * 10) + 1), "bad": bad}
+
+
 def score(pool, extra=None):
     """pool / extra: {代码: 因子 dict}。分位按 pool 算（extra 是池子外的自选股，拿池子的分布去比）。
-    -> {代码: {"p": 综合分位 0~1, "d": 档 1~10, "bad": [拖分最多的至多 3 个因子说明]}}"""
-    sorted_by = {k: sorted(f[k] for f in pool.values()) for k, _, _ in FACTORS}
-
-    def parts(f):
-        return {k: (_pct(sorted_by[k], f[k]) if s > 0 else 1 - _pct(sorted_by[k], f[k])) for k, s, _ in FACTORS}
-
-    every = dict(pool, **(extra or {}))
-    good = {code: parts(f) for code, f in every.items()}
-    total = {code: sum(g.values()) for code, g in good.items()}
-    ref = sorted(total[c] for c in pool)
-    out = {}
-    for code, t in total.items():
-        p = _pct(ref, t)
-        bad = [label for k, _, label in sorted(FACTORS, key=lambda x: good[code][x[0]]) if good[code][k] <= 0.2][:3]
-        out[code] = {"p": round(p, 4), "d": min(10, int(p * 10) + 1), "bad": bad}
-    return out
+    -> ({代码: _grade 的结果}, 各因子的池子分布, 池子综合分的分布)"""
+    dist = {k: sorted(f[k] for f in pool.values()) for k, _, _ in FACTORS}
+    good = {code: _good(f, dist) for code, f in dict(pool, **(extra or {})).items()}
+    ref = sorted(sum(good[c].values()) for c in pool)
+    return {code: _grade(g, ref) for code, g in good.items()}, dist, ref
 
 
-def _limit_up(code6, pct):
-    return pct is not None and pct >= (19.5 if code6.startswith(("300", "301", "688")) else 9.5)
+def score_one(proxy, code6):
+    """池子外的一只（聊天时问到的）：拉它的日 K，拿最近一次打分存下的池子分布去比。网络慢，在后台线程里调。"""
+    last = latest()
+    if not last.get("dist"):
+        raise OSError("还没打过分（每个交易日 14:40 打，或者菜单「选股 → 关注」）")
+    f = raw(market.day_ohlc(proxy, market._code6(code6), BARS), last.get("mkt") or {})
+    if not f:
+        raise OSError("日 K 不够（新股？）")
+    return _grade(_good(f, last["dist"]), last["ref"])
 
 
 # ---------------------------------------------------------------------- 跑一次
@@ -156,20 +158,12 @@ def run(proxy, scope, watch_codes, log=None):
     fac = {c: raw(got[c], mkt) for c in got}
     pool = {c: fac[c] for c in pool_codes if fac.get(c)}
     extra = {c: fac[c] for c in mine if c not in pool and fac.get(c)}
-    sc = score(pool, extra)
-    # 稳健池：昨天的留下还在前 KEEP 的，再从高到低补满；今天涨停买不到的不进
-    old = load_json(data_path(FILE), {}) or {}
-    today = time.strftime("%Y%m%d")
-    prev = old.get("pool_prev" if old.get("day") == today else "pool") or []
-    ok = [c for c in pool if not _limit_up(c, rows[c][1])]
-    kept = [c for c in prev if c in pool and sc[c]["p"] >= 1 - KEEP]
-    fresh = [c for c in sorted(ok, key=lambda c: -sc[c]["p"]) if c not in kept][:max(POOL_N - len(kept), 0)]
-    picks = sorted(kept + fresh, key=lambda c: -sc[c]["p"])
-    avoid = sorted((c for c in pool if sc[c]["p"] < AVOID), key=lambda c: sc[c]["p"])
-    res = {"day": today, "at": time.time(), "scope": scope if keep is not None and str(scope).lower() != "all" else "A500",
+    sc, dist, ref = score(pool, extra)
+    res = {"day": time.strftime("%Y%m%d"), "at": time.time(),
+           "scope": scope if keep is not None and str(scope).lower() != "all" else "A500",
            "total": len(pool), "missing": len(pool_codes) - len(pool),
-           "pool": picks, "pool_prev": prev, "kept": kept, "avoid": avoid,
-           "scores": {c: sc[c] for c in sc}, "names": {c: names.get(c) or c for c in sc},
+           "scores": sc, "names": {c: names.get(c) or c for c in sc},
+           "dist": dist, "ref": ref, "mkt": mkt,                      # 池子外的票临时打分用（score_one）
            "pct": {c: rows[c][1] for c in sc if c in rows}, "mine": [c for c in mine if c in sc]}
     save_json(data_path(FILE), res)
     if log:
@@ -182,43 +176,40 @@ def latest():
     return load_json(data_path(FILE), {}) or {}
 
 
-# ---------------------------------------------------------------------- 报告
-def report(res, top_avoid=30):
-    """-> (标题, markdown, 气泡文字)。"""
-    now = time.strftime("%Y-%m-%d %H:%M")
-    head = "⭐ %s 今日关注（%s）" % (now, res["scope"])
-    sc, nm, pct = res["scores"], res["names"], res["pct"]
+def describe(code6, f=None):
+    """一只票的因子分说明（聊天、报告用）：「因子分 1/10（避雷：波动大、放量——…）」。不在最近一次打分里返回空。"""
+    f = f or (latest().get("scores") or {}).get(code6)
+    if not f:
+        return ""
+    if f["p"] < AVOID:
+        return "因子分 %d/10（避雷：%s——近期过热，回测之后两周平均跑输约 1%%）" % (f["d"], "、".join(f["bad"]) or "综合垫底")
+    return "因子分 %d/10%s" % (f["d"], "（偏弱的：%s）" % "、".join(f["bad"]) if f["bad"] else "")
 
-    def fp(c):
-        return "%+.2f%%" % pct[c] if pct.get(c) is not None else "-"
+
+# ---------------------------------------------------------------------- 报告
+def report(res):
+    """-> (标题, markdown, 气泡文字)。只看自选；自选没掉进避雷区时气泡为空（安静存档）。"""
+    now = time.strftime("%Y-%m-%d %H:%M")
+    head = "⭐ %s 今日关注（自选因子分）" % now
+    sc, nm, pct = res["scores"], res["names"], res["pct"]
     mine_avoid = [c for c in res["mine"] if sc[c]["p"] < AVOID]
     md = ["# " + head, "",
-          "> %s %d 只按 8 个量价因子打分（%s）。" % (res["scope"], res["total"], "、".join(x[2] for x in FACTORS)),
-          "> 回测（全 A 2017~2026）：综合分最差 10% 之后两周平均跑输约 1%，每年都成立——**避雷可信**；"
-          "稳健池（少换手）扣成本年化约 +4~5%，同期大盘股等权 -0.3% / -10%，偏防守：大盘跌的年份也会亏、"
-          "大涨的年份会落后——**稳健池只作参考**。不是投资建议。", ""]
-    md += ["## 自选", ""]
+          "> 在 %s %d 只里按 8 个量价因子排位（%s），分 10 档，10 最好。" % (
+              res["scope"], res["total"], "、".join(x[2] for x in FACTORS)),
+          "> 回测（全 A 2017~2026）：1 档（最差 10%%，避雷）之后两周平均跑输约 1%%，每年都成立；"
+          "其他档位之间差别不大，高分不代表能涨。不是投资建议。", ""]
     if res["mine"]:
-        md += ["| 代码 | 名称 | 涨跌 | 因子分 | 拖分的 |", "|---|---|---|---|---|"]
+        md += ["| 代码 | 名称 | 涨跌 | 因子分 | 偏弱的 |", "|---|---|---|---|---|"]
         for c in sorted(res["mine"], key=lambda c: sc[c]["p"]):
-            md.append("| %s | %s | %s | %d/10%s | %s |" % (c, nm[c], fp(c), sc[c]["d"], " ⚠ 避雷" if c in mine_avoid else "",
-                                                     "、".join(sc[c]["bad"]) or "-"))
+            md.append("| %s | %s | %s | %d/10%s | %s |" % (
+                c, nm[c], "%+.2f%%" % pct[c] if pct.get(c) is not None else "-", sc[c]["d"],
+                " ⚠ 避雷" if c in mine_avoid else "", "、".join(sc[c]["bad"]) or "-"))
     else:
         md.append("没有能打分的自选（港股、北交所不算）。")
-    md += ["", "## 避雷（综合分最差的 10%%，%d 只，列最差 %d 只）" % (len(res["avoid"]), min(top_avoid, len(res["avoid"]))), "",
-           "| 代码 | 名称 | 涨跌 | 拖分的 |", "|---|---|---|---|"]
-    for c in res["avoid"][:top_avoid]:
-        md.append("| %s | %s | %s | %s |" % (c, nm[c], fp(c), "、".join(sc[c]["bad"]) or "-"))
-    kept = set(res["kept"])
-    md += ["", "## 稳健池（%d 只；「留」= 昨天就在，没跌出前 %d%% 就不换）" % (len(res["pool"]), KEEP * 100), "",
-           "| 代码 | 名称 | 涨跌 | 分位 | |", "|---|---|---|---|---|"]
-    for c in res["pool"]:
-        md.append("| %s | %s | %s | %.0f%% | %s |" % (c, nm[c], fp(c), sc[c]["p"] * 100, "留" if c in kept else "新"))
     if res.get("missing"):
-        md += ["", "> 有 %d 只日 K 没拉到，没参与打分。" % res["missing"]]
-    bubble = "今日关注：避雷 %d 只，稳健池 %d 只（新进 %d）" % (len(res["avoid"]), len(res["pool"]),
-                                                    len(res["pool"]) - len(kept & set(res["pool"])))
+        md += ["", "> 有 %d 只日 K 没拉到，没参与排位。" % res["missing"]]
+    bubble = ""
     if mine_avoid:
-        bubble += "\n⚠ 自选「%s」近期过热（%s），历史上之后两周平均跑输约 1%%" % (
-            "、".join(nm[c] for c in mine_avoid[:3]), "、".join(sc[mine_avoid[0]]["bad"][:3]) or "因子分垫底")
-    return head, "\n".join(md), bubble + "\n点我看报告"
+        bubble = "⚠ 自选「%s」近期过热（%s），历史上之后两周平均跑输约 1%%\n点我看报告" % (
+            "、".join(nm[c] for c in mine_avoid[:3]), "、".join(sc[mine_avoid[0]]["bad"]) or "因子分垫底")
+    return head, "\n".join(md), bubble
