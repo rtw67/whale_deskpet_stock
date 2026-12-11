@@ -73,7 +73,7 @@ class Watcher(Poller):
         self.profile_day = ""
         self.updated = ""
         self.alerts = deque(maxlen=50)         # [(时间, 文字)]
-        self.t_day = {}                        # 做 T：代码 -> (日期, 偏离阈值 %, 日线背景)，一天算一次（只在后台线程里读写）
+        self.t_day = {}                        # 做 T：代码 -> (日期, 偏离阈值 %, 日线背景, 前一天分时)，一天一次（只在后台线程里读写）
         self.t_done = {}                       # 做 T：(代码, high/low) -> [(HH:MM, 价格)]，当天提示过的
 
     @property
@@ -368,7 +368,7 @@ class Watcher(Poller):
     # ------------------------------------------------------------------ 做 T
     def _t_data(self, proxy, cfg):
         """后台线程：做 T 要看的自选股今天的分时、日线背景，和它们对应指数的分时
-        -> {"stocks": [(代码, 昨收, 分时, 偏离阈值, 日线背景)], "index": {指数代码: 分时}}。"""
+        -> {"stocks": [(代码, 昨收, 分时, 偏离阈值, 日线背景, 前一天分时)], "index": {指数代码: 分时}}。"""
         codes = cfg.get("watch_t_codes") or dsa.watchlist(cfg)
         codes = [c for c in (market.a_share(x) for x in codes) if c and not c.startswith("bj")]
         today = time.strftime("%Y%m%d")
@@ -383,11 +383,18 @@ class Watcher(Poller):
                 try:
                     bars = market._bars(proxy, code, "day", 40)
                     prev = [b for b in bars if b[0] < today]
-                    hit = self.t_day[code] = (today, tsignal.auto_dev(prev[-15:]), tsignal.day_context(bars, today))
+                    hit = (today, tsignal.auto_dev(prev[-15:]), tsignal.day_context(bars, today))
                 except net.ERRORS:
                     hit = (today, 1.5, {})
+                try:                                       # 前一天的分时：给分时 MACD 预热
+                    hist = market.history_days(proxy, code, 1)
+                    hit += (hist[0][1] if hist else None,)
+                except net.ERRORS:
+                    hit += (None,)
+                if hit[2]:
+                    self.t_day[code] = hit
             dev = cfg.get("watch_t_dev")
-            return code, pre, mins, float(dev if dev is not None else hit[1]), hit[2]
+            return code, pre, mins, float(dev if dev is not None else hit[1]), hit[2], hit[3]
 
         def index(code):
             try:
@@ -409,14 +416,15 @@ class Watcher(Poller):
         most = int(self.cfg.get("watch_t_max", 2))
         strict = self.cfg.get("watch_t_strict", True)
         hm = time.strftime("%H:%M", time.localtime(now))
-        for code, pre, mins, dev, ctx in data["stocks"]:
+        for code, pre, mins, dev, ctx, warm in data["stocks"]:
             q = self.stocks.get(code) or {}
             name = q.get("name") or code[2:]
             pct = (mins[-1][1] / pre - 1) * 100 if pre else q.get("pct")
             sig = tsignal.t_signal(mins, dev, pct, market._stock_limit(code, name))
             if not sig:
                 continue
-            good, why, miss = tsignal.judge(sig, ctx, data["index"].get(tsignal.index_for(code)))
+            div = tsignal.macd_divergence(mins, sig["kind"], warm)
+            good, why, miss = tsignal.judge(sig, ctx, data["index"].get(tsignal.index_for(code)), div)
             kind, price = sig["kind"], sig["price"]
             seen = ("t-cand", code, kind, hm)
             if strict and not good:

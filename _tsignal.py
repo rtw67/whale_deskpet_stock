@@ -8,20 +8,26 @@ dev 按这只票最近 10 天的平均振幅自动定（振幅的 0.35 倍，夹
 开盘 15 分钟内均价线还没稳、14:55 以后来不及反向操作，都不提示；离涨跌停不到 1.5% 的也不提示（封板 / 压板不是做 T 的时机）。
 
 光有上面这些（「候选」）成功率不高。拿 A500 全部、21 个交易日（2026-11 ~ 12）的 5 分钟 K 回测
-（成功 = 之后先朝提示方向走出 max(1%, dev/2)，没先反着走这么多）：全部候选 3468 次只有 26% 成功、收盘平均亏 0.7%——
-主要输在大盘带着走的时候（大盘拉升日一大片票同时「高抛」，几乎全错）。再要求下面三条都满足（judge）：
+（成功 = 之后先朝提示方向走出 max(1%, dev/2)，没先反着走这么多）：全部候选 3382 次只有 26% 成功、收盘平均亏 0.7%——
+主要输在大盘带着走的时候（大盘拉升日一大片票同时「高抛」，几乎全错）。再要求下面四条都满足（judge）：
 
     大盘不同向：对应指数（上证 / 深成 / 创业板 / 科创 50）在它自己均价线的另一边——高抛时大盘在均价线下方
                 （大盘已经走弱、这只票还在冲），低吸反过来。偏离是这只票自己的，不是大盘带的
-    到了关键位：高抛在昨日高点 / 20 日高点附近（压力），低吸在昨日低点 / 20 日低点 / 20 日线附近（支撑）
+    到了关键位或分时 MACD 背离：关键位 = 高抛在昨日高点 / 20 日高点附近（压力），低吸在昨日低点 / 20 日低点 /
+                20 日线附近（支撑）；背离 = 价格新高 DIF 没新高（顶背离）/ 价格新低 DIF 没新低（底背离）
+    顺着日线 MA5：高抛时现价在 5 日线上方（短线涨多了），低吸时在下方；逆着 MA5 做的明显差
     这只票今天不是单边：10:30 以后 85% 以上的时间都在均价线同一侧算单边，逆着单边做容易卖飞 / 接刀
 
-三条都满足的：挑条件用的 300 只里 36 次、69% 成功；没参与挑条件的另外 200 只里 26 次、62% 成功；
-合计 62 次约 66% 成功、收盘平均赚 0.8%，分散在十几个交易日里。代价是少：一只票平均一个多月一次。
-这段时间大盘偏弱，低吸的样本只有几次，说不准；高抛的结论更可靠。
-回测里看不出用处的（缩量、顺日线趋势、偏离特别大、大盘同步掉头）没放进来。
+各条单独看（全部 3382 次候选）：大盘同向偏离 0.6% 以上的 20% 成功、反向的 56%；分时 MACD 背离把高抛从 26% 提到 36%、
+低吸从 25% 提到 40%；高抛时离 MA5 越远越好（MA5 下方 22%、高出 7% 以上 48%）。
+四条都满足的 59 次：71% 成功、收盘平均赚 1.0%，分散在 15 个交易日里；股票分成两半分别看是 80% 和 62%。
+代价是少：一只票平均一个多月一次。这段时间大盘偏弱，低吸的样本只有几次，说不准；高抛的结论更可靠。
+样本就几十次，71% 和 66% 这种差别分不出高低，别当成精确数字。
+回测里看不出用处的（缩量、顺 20 日线趋势、偏离分时均价特别大、大盘同步掉头）没放进来。
 都是纯计算，不联网；盯盘（_watch.py）负责拉数据、去重和冒气泡。
 """
+
+import _indicators as ind
 
 START, END = "0945", "1455"
 EDGE = 0.25                      # 「上沿 / 下沿」：今天振幅最上面 / 最下面的这么多
@@ -64,13 +70,42 @@ def one_side(mins):
 
 
 def day_context(bars, day):
-    """日 K（_bars 的格式）-> 这一天之前的日线背景：昨日高低、20 日线、20 日高低。"""
+    """日 K（_bars 的格式）-> 这一天之前的日线背景：昨日高低、20 日线、20 日高低、前 4 天收盘（算带今天的 MA5）。"""
     prev = [b for b in bars if b[0] < day]
     if len(prev) < 20:
         return {}
     last20 = prev[-20:]
     return {"prev_high": prev[-1][2], "prev_low": prev[-1][3], "ma20": sum(b[1] for b in last20) / 20,
-            "high20": max(b[2] for b in last20), "low20": min(b[3] for b in last20)}
+            "high20": max(b[2] for b in last20), "low20": min(b[3] for b in last20),
+            "closes4": [b[1] for b in prev[-4:]]}
+
+
+def macd_divergence(mins, kind, warm=None):
+    """分时 MACD 背离：高抛看顶背离（最近 15 分钟的高点不低于前面的高点，DIF 却比那时低），低吸看底背离。
+    两个高 / 低点之间至少隔 15 分钟，而且中间回调 / 反弹过 0.5% 以上（是两个波峰，不是一路涨）。
+    warm：前一天的分时，接在前面给 MACD 预热（不然开盘那会儿 DIF 不准）。"""
+    if not mins:
+        return False
+    allp = [p for _, p, _ in (warm or [])] + [p for _, p, _ in mins]
+    dif = ind.macd(allp)[0][len(allp) - len(mins):]
+    times = [_tmin(t) for t, _, _ in mins]
+    prices = [p for _, p, _ in mins]
+    end = times[-1]
+    recent = [i for i, t in enumerate(times) if t >= end - 15]
+    early = [i for i, t in enumerate(times) if _tmin(START) - 15 <= t <= end - 30]
+    if not recent or not early:
+        return False
+    pick = max if kind == "high" else min
+    p1 = pick(early, key=lambda i: prices[i])
+    p2 = pick(recent, key=lambda i: prices[i])
+    between = prices[p1 + 1:recent[0]]
+    if not between:
+        return False
+    if kind == "high":
+        return (prices[p2] >= prices[p1] * 0.999 and dif[p2] < dif[p1]
+                and min(between) <= prices[p1] * 0.995)
+    return (prices[p2] <= prices[p1] * 1.001 and dif[p2] > dif[p1]
+            and max(between) >= prices[p1] * 1.005)
 
 
 def index_for(code):
@@ -107,8 +142,9 @@ def t_signal(mins, dev, pct=None, limit=10.0):
     return {"kind": kind, "price": price, "avg": avg, "off": off, "side": one_side(mins)}
 
 
-def judge(sig, ctx, index_mins):
-    """候选信号够不够格提示 -> (够格, [满足的理由], [差的条件])。三条见模块说明，都满足才够格。"""
+def judge(sig, ctx, index_mins, div=False):
+    """候选信号够不够格提示 -> (够格, [满足的理由], [差的条件])。四条见模块说明，都满足才够格。
+    div：有没有分时 MACD 背离（macd_divergence 算，要前一天的分时预热，所以由调用方算好传进来）。"""
     high = sig["kind"] == "high"
     price = sig["price"]
     ok, miss = [], []
@@ -133,8 +169,19 @@ def judge(sig, ctx, index_mins):
         ok.append("到 20 日低点 %.2f" % ctx["low20"])
     elif not high and abs(price / ctx["ma20"] - 1) <= 0.01:
         ok.append("到 20 日线 %.2f" % ctx["ma20"])
+    elif div:
+        pass
     else:
-        miss.append("没到关键位")
+        miss.append("没到关键位、也没背离")
+    if div:
+        ok.append("分时 MACD %s背离" % ("顶" if high else "底"))
+    if ctx and len(ctx.get("closes4") or []) == 4:
+        ma5 = (sum(ctx["closes4"]) + price) / 5
+        off5 = (price / ma5 - 1) * 100
+        if off5 * (1 if high else -1) >= 0:
+            ok.append("%s 5 日线 %.1f%%" % ("高出" if high else "低于", abs(off5)))
+        else:
+            miss.append("在 5 日线%s（%+.1f%%），逆着短线趋势" % ("下方" if high else "上方", off5))
     side = sig.get("side")
     if side is not None and (side >= ONE_SIDE if high else side <= 1 - ONE_SIDE):
         miss.append("今天单边%s" % ("上涨" if high else "下跌"))
