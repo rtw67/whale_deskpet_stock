@@ -1039,6 +1039,54 @@ def today_minutes(proxy, code):
     return (days[past[-1]][-1][1] if past else None), days.get(today, []), "新浪"
 
 
+# 交易时段（HHMM）：A 股 9:30-11:30、13:00-15:00；港股 9:30-12:00、13:00-16:00（看分时画横轴用）
+SESSIONS_A = (("0930", "1130"), ("1300", "1500"))
+SESSIONS_HK = (("0930", "1200"), ("1300", "1600"))
+
+
+def stock_minutes(proxy, code):
+    """一只股票（A 股 sh603893 / 港股 hk00883）最近一个交易日的分时 -> {"pre", "day", "mins", "src"}。
+    盘中就是今天；休市时是上一个交易日（两家接口都这样给）。mins: [(HHMM, 价格, 这一分钟的成交额)]。
+    东财 trends2（港股市场代码 116）-> 腾讯 minute/query（给的是累计成交额，拆回每分钟）。"""
+    hk = code.startswith("hk")
+    end = "1600" if hk else "1500"
+    try:
+        q = urllib.parse.urlencode({"secid": ("116." if hk else "1." if code.startswith("sh") else "0.") + code[2:],
+                                    "ndays": 1, "fields1": "f1,f2,f8", "fields2": "f51,f53,f57", "iscr": 0})
+        d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/trends2/get?" + q, proxy,
+                                          timeout=10, retry=False))
+        data = d.get("data") or {}
+        mins, day = [], ""
+        for row in data.get("trends") or []:
+            t, price, amt = row.split(",")[:3]
+            day, hm = t.split()
+            hm = hm.replace(":", "")
+            if hm <= end:
+                mins.append((hm, float(price), float(amt)))
+        if mins:
+            return {"pre": data.get("preClose"), "day": day.replace("-", ""), "mins": mins, "src": "东财"}
+    except net.ERRORS:
+        pass
+    d = net.get_json("https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=" + code, proxy, timeout=10)
+    x = (d.get("data") or {}).get(code) or {}
+    raw = (x.get("data") or {}).get("data") or []
+    qt = (x.get("qt") or {}).get(code) or []
+    mins, last = [], 0.0
+    for p in raw:
+        f = p.split()
+        if len(f) >= 4 and f[0] <= end:
+            cum = float(f[3])
+            mins.append((f[0], float(f[1]), max(cum - last, 0.0)))
+            last = cum
+    if not mins:
+        raise OSError("%s 的分时拉不到" % code)
+    try:
+        pre = float(qt[4])
+    except (IndexError, ValueError):
+        pre = None
+    return {"pre": pre, "day": (x.get("data") or {}).get("date") or "", "mins": mins, "src": "腾讯"}
+
+
 def history_days(proxy, code, n=4):
     """今天之前最近 n 个交易日的分时 -> [(YYYYMMDD, 分时)]，新的在前。一天只拉一次（缓存）。
     顺序：东财 -> 腾讯 -> 新浪（同花顺没有多日分时）。"""

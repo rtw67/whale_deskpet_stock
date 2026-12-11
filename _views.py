@@ -409,7 +409,7 @@ def _m_world(pet, body, w, head, title):
 
 
 def _m_mine(pet, body, w, head, title):
-    """自选股的涨跌：名称、现价、涨跌幅、分级（日 / 周 / 月）。按住一行上下拖换顺序，× 移出自选，
+    """自选股的涨跌：名称、现价、涨跌幅、分级（日 / 周 / 月）。单击一行看分时，按住上下拖换顺序，× 移出自选，
     「管理」打开自选窗口加股票、调分级。"""
     manage = tk.Label(head, text="管理", bg=BG, fg=LINK_FG, font=(FONT, 8), cursor="hand2")
     manage.pack(side="right")
@@ -445,7 +445,8 @@ DRAG_HOT = "#3a4766"
 
 
 def _drag_rows(pet, w, rows, codes):
-    """自选那几行能拖着换顺序：按住一行上下拖，松手放到高亮的位置。新顺序写回自选列表（DSA 的 STOCK_LIST）。"""
+    """自选那几行能拖着换顺序：按住一行上下拖，松手放到高亮的位置。新顺序写回自选列表（DSA 的 STOCK_LIST）。
+    单击（没拖动）打开这只的分时。"""
     st = {}
 
     def paint(i, bg):
@@ -479,6 +480,11 @@ def _drag_rows(pet, w, rows, codes):
         src, to, moved = st.pop("src"), st.pop("to"), st.pop("moved")
         paint(to, BG)
         if not moved or src == to:
+            if not moved:                                # 单击（没拖）：看分时
+                c = market.quote_code(codes[src])
+                if c:
+                    q = w.stocks.get(c) or {}
+                    open_minutes(pet, c, q.get("name") or lookup.name_of(pet.ext_cfg(NAME), codes[src]) or c)
             return
         new = list(codes)
         new.insert(to, new.pop(src))
@@ -780,16 +786,181 @@ def _render_members(pet):
                  ("%.2f" % r["price"] if isinstance(r.get("price"), (int, float)) else "-", MSG_FG, FONT),
                  (fmt_amount(r.get("amount"), SHORT), DETAIL_FG, FONT),
                  ("%.1f%%" % r["turnover"] if isinstance(r.get("turnover"), (int, float)) else "-", DETAIL_FG, FONT)]
-        for j, (t, fg, font) in enumerate(cells):
-            tk.Label(box, text=t, bg=BG, fg=fg, font=(font, 9), anchor="w").grid(row=i, column=j, sticky="w",
-                                                                               padx=(0, 12))
         code = r.get("code") or ""
+        for j, (t, fg, font) in enumerate(cells):
+            x = tk.Label(box, text=t, bg=BG, fg=fg, font=(font, 9, "underline") if j == 0 else (font, 9), anchor="w")
+            x.grid(row=i, column=j, sticky="w", padx=(0, 12))
+            if j == 0 and market.quote_code(code):
+                x.configure(cursor="hand2")
+                x.bind("<Button-1>", lambda e, c=market.quote_code(code), n=r.get("name") or code:
+                       open_minutes(pet, c, n))
         if code.lower() in have:
             tk.Label(box, text="已自选", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).grid(row=i, column=6, sticky="w")
         elif code:
             a = tk.Label(box, text="+ 自选", bg=BG, fg=LINK_FG, font=(FONT, 8), cursor="hand2")
             a.grid(row=i, column=6, sticky="w")
             a.bind("<Button-1>", lambda e, code=code: (lookup.toggle(pet, code, True), _render_members(pet)))
+
+
+# ---------------------------------------------------------------------- 分时
+MINUTES = "stock-minutes"
+CH_W, CH_PRICE, CH_VOL, CH_PAD = LOOK_W, 210, 56, 46      # 画布宽、价格区高、成交额区高、左右留给刻度的宽
+PRICE_FG, AVG_FG = "#e6e6e6", MINE_FG                      # 价格线白、均价线黄（和行情软件一样）
+
+
+def open_minutes(pet, code, name):
+    """一只股票的分时（自选、板块个股里点名称打开）：价格线、均价线、昨收、每分钟成交额；鼠标移上去看那一分钟。
+    盘中每分钟自己刷新；休市时是最近一个交易日。已经开着就换成这只。"""
+    def build(top, body, head):
+        link(head, "刷新", lambda: _load_minutes(pet))
+        title = tk.Label(body, bg=BG, fg=TITLE_FG, font=(FONT, 10, "bold"), anchor="w")
+        title.pack(fill="x", padx=10)
+        info = tk.Label(body, bg=BG, fg=DETAIL_FG, font=(FONT, 8), anchor="w")
+        info.pack(fill="x", padx=10)
+        cv = tk.Canvas(body, width=CH_W, height=CH_PRICE + CH_VOL + 30, bg=BG, highlightthickness=0)
+        cv.pack(padx=10, pady=(2, 10))
+        cv.bind("<Motion>", lambda e: _minutes_cross(e.x))
+        cv.bind("<Leave>", lambda e: _minutes_cross(None))
+        _w[MINUTES] = {"title": title, "info": info, "cv": cv}
+
+        def tick():                                  # 这只票的交易时间里每分钟拉一次（港股开到 16:00）
+            win = _w.get(MINUTES) or {}
+            sessions = market.SESSIONS_HK if win.get("code", "").startswith("hk") else market.SESSIONS_A
+            hm = time.strftime("%H%M")
+            trading = time.localtime().tm_wday < 5 and any(a <= hm <= b for a, b in sessions)
+            if trading and time.time() - win.get("at", 0) >= 60 and not win.get("busy"):
+                _load_minutes(pet)
+
+        _every_second(top, tick)
+
+    single_panel(pet, MINUTES, "分时", build)
+    _w[MINUTES].update(code=code, name=name, data=None, err="", at=0)
+    _render_minutes()
+    _load_minutes(pet)
+
+
+def _load_minutes(pet):
+    if not panel_alive(MINUTES):
+        return
+    win = _w[MINUTES]
+    code, token = win["code"], time.time()
+    win.update(busy=True, token=token, at=time.time())
+    proxy = pet.ext_cfg(NAME).get("proxy") or ""
+
+    def done(res, exc):
+        if not panel_alive(MINUTES) or _w[MINUTES].get("token") != token:      # 换了股票 / 关了：这份作废
+            return
+        win.update(busy=False, data=res if exc is None else win.get("data"), err=str(exc)[:100] if exc else "")
+        _render_minutes()
+
+    pet.run_bg(lambda: market.stock_minutes(proxy, code), done)
+
+
+def _minute_x(hm, sessions):
+    """HHMM -> 横轴上的位置（0~1），午休不占地方。"""
+    total = sum(_span(a, b) for a, b in sessions)
+    pos = 0
+    for a, b in sessions:
+        if hm <= b:
+            return (pos + max(_span(a, hm), 0)) / total
+        pos += _span(a, b)
+    return 1.0
+
+
+def _span(a, b):
+    return (int(b[:2]) * 60 + int(b[2:])) - (int(a[:2]) * 60 + int(a[2:]))
+
+
+def _render_minutes():
+    if not panel_alive(MINUTES):
+        return
+    win = _w[MINUTES]
+    cv, d = win["cv"], win.get("data")
+    cv.delete("all")
+    win["points"] = []
+    if not d or not d.get("mins"):
+        win["title"].configure(text=win["name"])
+        win["info"].configure(text="出错了：%s" % win["err"] if win.get("err") else "拉取中…")
+        return
+    mins, pre = d["mins"], d.get("pre")
+    sessions = market.SESSIONS_HK if win["code"].startswith("hk") else market.SESSIONS_A
+    price = mins[-1][1]
+    pre = pre or mins[0][1]
+    pct = (price / pre - 1) * 100
+    color = UP_FG if pct > 0 else DOWN_FG if pct < 0 else MSG_FG
+    day = d.get("day") or ""
+    today = time.strftime("%Y%m%d")
+    win["title"].configure(text="%s  %s  %.2f  %s" % (win["name"], win["code"][2:], price, fmt_pct(pct)), fg=color)
+    amount = sum(a for _, _, a in mins)
+    win["info"].configure(text="%s · 昨收 %.2f · 成交额 %s · %s%s" % (
+        "今天" if day == today else "%s-%s 收盘" % (day[4:6], day[6:8]) if len(day) == 8 else "",
+        pre, fmt_amount(amount, SHORT), d.get("src", ""), " · 出错：%s" % win["err"] if win.get("err") else ""))
+    # 纵轴：以昨收为中线上下对称，至少 ±0.5%
+    hi, lo = max(p for _, p, _ in mins), min(p for _, p, _ in mins)
+    span = max(hi - pre, pre - lo, pre * 0.005) * 1.08
+    top, bottom = 8, CH_PRICE
+    left, right = CH_PAD, CH_W - CH_PAD
+    y = lambda p: top + (pre + span - p) / (2 * span) * (bottom - top)
+    x = lambda hm: left + _minute_x(hm, sessions) * (right - left)
+    for p, anchor_txt in ((pre + span, "top"), (pre, "mid"), (pre - span, "bottom")):
+        yy = y(p)
+        fg = UP_FG if p > pre else DOWN_FG if p < pre else DETAIL_FG
+        cv.create_text(left - 4, yy, text="%.2f" % p, fill=fg, font=(FONT, 7), anchor="e")
+        cv.create_text(right + 4, yy, text="%+.2f%%" % ((p / pre - 1) * 100), fill=fg, font=(FONT, 7), anchor="w")
+    cv.create_line(left, y(pre), right, y(pre), fill=DETAIL_FG, dash=(3, 3))
+    cv.create_rectangle(left, top, right, bottom, outline=FAINT_FG)
+    # 横轴刻度：开盘、午休、收盘
+    marks = [sessions[0][0], sessions[0][1], sessions[1][1]]
+    labels = ["%s:%s" % (sessions[0][0][:2], sessions[0][0][2:]),
+              "%s:%s/%s:%s" % (sessions[0][1][:2], sessions[0][1][2:], sessions[1][0][:2], sessions[1][0][2:]),
+              "%s:%s" % (sessions[1][1][:2], sessions[1][1][2:])]
+    for hm, text, anchor in zip(marks, labels, ("w", "center", "e")):
+        cv.create_text(x(hm), bottom + 10, text=text, fill=DETAIL_FG, font=(FONT, 7), anchor=anchor)
+    mid = x(sessions[0][1])
+    cv.create_line(mid, top, mid, bottom, fill=FAINT_FG, dash=(2, 4))
+    # 价格线、均价线
+    pts, avg_pts, w_sum, pw_sum = [], [], 0.0, 0.0
+    for hm, p, a in mins:
+        w_sum, pw_sum = w_sum + a, pw_sum + p * a
+        avg = pw_sum / w_sum if w_sum else p
+        pts += [x(hm), y(p)]
+        avg_pts += [x(hm), y(avg)]
+        win["points"].append((x(hm), hm, p, avg, a))
+    if len(pts) >= 4:
+        cv.create_line(*avg_pts, fill=AVG_FG, width=1)
+        cv.create_line(*pts, fill=PRICE_FG, width=1)
+    # 成交额柱子：比上一分钟涨了红、跌了绿
+    vtop, vbottom = bottom + 22, bottom + 22 + CH_VOL
+    mx = max(a for _, _, a in mins) or 1
+    bw = max((right - left) / sum(_span(a, b) for a, b in sessions) - 0.3, 1)
+    last = pre
+    for hm, p, a in mins:
+        xx = x(hm)
+        h = (vbottom - vtop) * a / mx
+        cv.create_rectangle(xx - bw / 2, vbottom - h, xx + bw / 2, vbottom, outline="",
+                            fill=UP_FG if p >= last else DOWN_FG)
+        last = p
+    cv.create_text(left - 4, vtop, text=fmt_amount(mx, SHORT), fill=DETAIL_FG, font=(FONT, 7), anchor="ne")
+
+
+def _minutes_cross(mx):
+    """十字线：鼠标所在的那一分钟的时间、价格、涨跌、均价、成交额。"""
+    if not panel_alive(MINUTES):
+        return
+    win = _w[MINUTES]
+    cv = win["cv"]
+    cv.delete("cross")
+    pts = win.get("points") or []
+    if mx is None or not pts:
+        return
+    px, hm, p, avg, a = min(pts, key=lambda t: abs(t[0] - mx))
+    pre = (win.get("data") or {}).get("pre") or pts[0][2]
+    cv.create_line(px, 8, px, CH_PRICE + 22 + CH_VOL, fill=DETAIL_FG, tags="cross")
+    text = "%s:%s  %.2f  %s  均 %.2f  %s" % (hm[:2], hm[2:], p, fmt_pct((p / pre - 1) * 100), avg,
+                                            fmt_amount(a, SHORT))
+    anchor = "nw" if px < CH_W / 2 else "ne"
+    cv.create_text(px + (6 if anchor == "nw" else -6), 10, text=text, fill=MSG_FG, font=(FONT, 8), anchor=anchor,
+                   tags="cross")
 
 
 # ---------------------------------------------------------------------- 资讯
