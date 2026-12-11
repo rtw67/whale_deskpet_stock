@@ -317,7 +317,7 @@ def _render_board(pet, w):
 def _render_module(pet, w, parent, key, col, order, edit):
     title, render = MODULES[key]
     head = tk.Frame(parent, bg=BG)
-    head.pack(fill="x", pady=(8, 0))
+    head.pack(fill="x", pady=(6, 0))
     lbl = tk.Label(head, text=title, bg=BG, fg=TITLE_FG, font=(FONT, 9, "bold"))
     lbl.pack(side="left")
     if edit:
@@ -350,44 +350,62 @@ def _render_layout_bar(pet, w, box, lay):
 
 
 # ------------------------------------------------------------ 各个模块：render(pet, body, w, head, 标题)
+def _hover(widget, text):
+    """鼠标停在 widget 上时在旁边显示 text（小黄条），移开消失。压缩掉的说明、全文放这里。"""
+    tip = {}
+
+    def show(e):
+        t = tk.Toplevel(widget)
+        t.overrideredirect(True)
+        t.attributes("-topmost", True)
+        tk.Label(t, text=text, bg="#2a3040", fg=MSG_FG, font=(FONT, 8), wraplength=360, justify="left",
+                 padx=6, pady=4).pack()
+        t.geometry("+%d+%d" % (e.x_root + 12, e.y_root + 14))
+        tip["t"] = t
+
+    def hide(e):
+        t = tip.pop("t", None)
+        if t is not None:
+            t.destroy()
+    widget.bind("<Enter>", show, add="+")
+    widget.bind("<Leave>", hide, add="+")
+
+
+IDX_SHORT = {"上证指数": "上证", "深证成指": "深成", "创业板指": "创业板", "恒生指数": "恒指", "日经225": "日经",
+             "韩国KOSPI": "KOSPI"}
+
+
+def _quote_grid(body, items):
+    """一行两个的行情格子：[(名称, 现价, 涨跌幅, 灰着)]。指数、外盘用。"""
+    for k, (name, price, pct, faint) in enumerate(items):
+        r, c = divmod(k, 2)
+        color = FAINT_FG if faint else UP_FG if (pct or 0) >= 0 else DOWN_FG
+        tk.Label(body, text=IDX_SHORT.get(name, name), bg=BG, fg=FAINT_FG if faint else MSG_FG, font=(FONT, 9),
+                 width=7, anchor="w").grid(row=r, column=c * 3, sticky="w", padx=(10 if c else 0, 0))
+        tk.Label(body, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
+                 font=(FONT, 9), width=8, anchor="w").grid(row=r, column=c * 3 + 1, sticky="w")
+        tk.Label(body, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 9), width=7,
+                 anchor="w").grid(row=r, column=c * 3 + 2, sticky="w")
+
+
 def _m_index(pet, body, w, head, title):
-    """指数：点位、涨跌幅（涨跌家数不按指数看，有全市涨跌模块）。"""
+    """指数：点位、涨跌幅，一行两个（涨跌家数不按指数看，有全市涨跌模块）。"""
     if not w.idx:
         tk.Label(body, text="还没有数据：开盘后会自动盯，也可以点「刷新」", bg=BG, fg=DETAIL_FG,
                  font=(FONT, 8), wraplength=COL_W, justify="left").pack(anchor="w")
         return
-    for i in w.idx:
-        row = tk.Frame(body, bg=BG)
-        row.pack(fill="x")
-        pct = i.get("pct")
-        color = UP_FG if (pct or 0) >= 0 else DOWN_FG
-        tk.Label(row, text=i.get("name", ""), bg=BG, fg=MSG_FG, font=(FONT, 9), width=8, anchor="w").pack(side="left")
-        price = i.get("price")
-        tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
-                 font=(FONT, 10), width=9, anchor="w").pack(side="left")
-        tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 10), width=8, anchor="w").pack(side="left")
+    _quote_grid(body, [(i.get("name", ""), i.get("price"), i.get("pct"), False) for i in w.idx])
 
 
 def _m_world(pet, body, w, head, title):
-    """外盘：恒生、恒生科技、日经、KOSPI、纳指期货。不是今天的行情（休市 / 还没开）标上日期、灰着显示。"""
+    """外盘：恒生、恒生科技、日经、KOSPI、纳指期货，一行两个。不是今天的行情（休市 / 还没开）灰着显示。"""
     if not w.world:
         tk.Label(body, text="还没有数据，点「刷新」拉一次", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
         return
-    title.configure(text="外盘（%s）" % w.world_source)
     today = time.strftime("%Y-%m-%d")
-    for i in w.world:
-        row = tk.Frame(body, bg=BG)
-        row.pack(fill="x")
-        pct, price, at = i.get("pct"), i.get("price"), i.get("at")
-        stale = not at or time.strftime("%Y-%m-%d", time.localtime(at)) != today
-        color = FAINT_FG if stale else UP_FG if (pct or 0) >= 0 else DOWN_FG
-        tk.Label(row, text=i["name"], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8, anchor="w").pack(side="left")
-        tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
-                 font=(FONT, 10), width=9, anchor="w").pack(side="left")
-        tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 10), width=8, anchor="w").pack(side="left")
-        if at:
-            tk.Label(row, text=time.strftime("%m-%d" if stale else "%H:%M", time.localtime(at)), bg=BG,
-                     fg=DETAIL_FG, font=(FONT, 8)).pack(side="left")
+    _quote_grid(body, [(i["name"], i.get("price"), i.get("pct"),
+                        not i.get("at") or time.strftime("%Y-%m-%d", time.localtime(i["at"])) != today)
+                       for i in w.world])
 
 
 def _m_mine(pet, body, w, head, title):
@@ -486,37 +504,35 @@ def _remove_mine(pet, w, code):
 
 
 def _m_volume(pet, body, w, head, title):
-    """量能：两市成交额（上证 + 深证）现在多少、推算全天多少、和昨天比。"""
-    title.configure(text="量能（沪深两市成交额）")
+    """量能：两市成交额（上证 + 深证）现在多少、推算全天多少、和昨天同一时刻比，一行。悬停看昨天全天。"""
+    title.configure(text="量能（两市成交额）")
     v = w.volume
     if not v:
         tk.Label(body, text="还没有数据", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
         return
-    row = tk.Frame(body, bg=BG)
-    row.pack(fill="x")
-    tk.Label(row, text="现在 %s" % fmt_amount(v["now"], BIG), bg=BG, fg=MSG_FG, font=(FONT, 10)).pack(side="left")
+    bits = ["现在 %s" % fmt_amount(v["now"], BIG)]
     if v.get("pred"):
-        tk.Label(row, text="   预计全天 %s" % fmt_amount(v["pred"], BIG), bg=BG, fg=MSG_FG,
-                 font=(FONT, 10, "bold")).pack(side="left")
-    else:
-        tk.Label(row, text="   开盘 15 分钟后再推算全天", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(side="left")
-    bits = []
-    if v.get("yday"):
-        bits.append("昨天全天 %s" % fmt_amount(v["yday"], BIG))
-    if v.get("pred") and v.get("yday"):
-        d = (v["pred"] / v["yday"] - 1) * 100
-        bits.append("预计%s %.0f%%" % ("放量" if d >= 0 else "缩量", abs(d)))
+        bits.append("预计全天 %s" % fmt_amount(v["pred"], BIG))
     if isinstance(v.get("vs"), (int, float)):
-        bits.append("较昨天同一时刻 %+.0f%%" % v["vs"])
-    if bits:
-        d = v.get("vs") or 0
-        tk.Label(body, text=" · ".join(bits), bg=BG, fg=UP_FG if d >= 10 else DOWN_FG if d <= -10 else DETAIL_FG,
-                 font=(FONT, 8), wraplength=COL_W, justify="left").pack(anchor="w")
+        bits.append("较昨天同时 %+.0f%%" % v["vs"])
+    d = v.get("vs") or 0
+    lbl = tk.Label(body, text=" · ".join(bits), bg=BG, fg=UP_FG if d >= 10 else DOWN_FG if d <= -10 else MSG_FG,
+                   font=(FONT, 9))
+    lbl.pack(anchor="w")
+    tip = []
+    if v.get("yday"):
+        tip.append("昨天全天 %s" % fmt_amount(v["yday"], BIG))
+    if v.get("pred") and v.get("yday"):
+        tip.append("预计%s %.0f%%" % ("放量" if v["pred"] >= v["yday"] else "缩量", abs(v["pred"] / v["yday"] - 1) * 100))
+    if not v.get("pred"):
+        tip.append("开盘 15 分钟后再推算全天")
+    if tip:
+        _hover(lbl, " · ".join(tip))
 
 
 def _m_boards(pet, body, w, head, title):
-    """板块：标题栏「涨幅 / 资金」切换。涨幅看领涨 / 领跌，资金看主力净流入 / 净流出最多的
-    （成交额太小的细分行业不列）；点一行看这个板块的个股。排序方式记在布局文件里。"""
+    """板块：标题栏「涨幅 / 资金」切换。涨幅看领涨 / 领跌，资金看主力净流入 / 净流出最多的，左右并排各 5 个
+    （成交额太小的细分行业不列）；点一个看这个板块的个股。排序方式记在布局文件里。"""
     sort = _board_sort()
     for text, how in (("资金", "inflow"), ("涨幅", "pct")):          # side="right"：显示出来是 涨幅 资金
         on = how == sort
@@ -533,17 +549,20 @@ def _m_boards(pet, body, w, head, title):
                      bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
             return
         who = "主力" if w.flow_source == "东财" else ""             # 新浪的是全部成交的净流入
-        groups = ((who + "净流入（%s）" % w.flow_source, [b for b in w.flow_in if (b.get("inflow") or 0) > 0], 6),
-                  (who + "净流出", [b for b in w.flow_out if (b.get("inflow") or 0) < 0], 4))
+        groups = ((who + "净流入", [b for b in w.flow_in if (b.get("inflow") or 0) > 0]),
+                  (who + "净流出", [b for b in w.flow_out if (b.get("inflow") or 0) < 0]))
     else:
         if not w.boards:
             tk.Label(body, text="还没有数据", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
             return
-        groups = (("领涨", w.boards, 6), ("领跌", w.low_boards or w.boards[-4:], 4))
-    for i, (name, boards, n) in enumerate(groups):
-        tk.Label(body, text=name, bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w", pady=(4 if i else 0, 0))
-        for b in _big_boards(market.dedupe_boards(boards), min_amt)[:n]:
-            _board_row(pet, body, b, UP_FG if i == 0 else DOWN_FG, flow=sort == "inflow")
+        groups = (("领涨", w.boards), ("领跌", w.low_boards or w.boards[-4:]))
+    grid = tk.Frame(body, bg=BG)
+    grid.pack(anchor="w")
+    for c, (name, boards) in enumerate(groups):
+        tk.Label(grid, text=name, bg=BG, fg=DETAIL_FG, font=(FONT, 8)).grid(
+            row=0, column=c * 2, sticky="w", padx=(14 if c else 0, 0))
+        for r, b in enumerate(_big_boards(market.dedupe_boards(boards), min_amt)[:5]):
+            _board_cell(pet, grid, b, r + 1, c, UP_FG if c == 0 else DOWN_FG, sort == "inflow")
 
 
 def _big_boards(boards, min_amt):
@@ -552,47 +571,43 @@ def _big_boards(boards, min_amt):
             if not isinstance(b.get("amount"), (int, float)) or b["amount"] >= min_amt]
 
 
-def _board_row(pet, box, b, color, flow=False):
-    """一行板块；整行可以点，点开看这个板块的个股。flow=True 时资金放前面（按资金排的时候）。"""
-    row = tk.Frame(box, bg=BG, cursor="hand2")
-    row.pack(fill="x")
-    name = tk.Label(row, text=b.get("name", "")[:8], bg=BG, fg=MSG_FG, font=(FONT, 9, "underline"),
-                    width=10, anchor="w")
-    pct = b.get("pct")
-    pct_fg = UP_FG if isinstance(pct, (int, float)) and pct > 0 else DOWN_FG if isinstance(pct, (int, float)) \
-        and pct < 0 else DETAIL_FG
+def _board_cell(pet, grid, b, r, c, color, flow=False):
+    """板块格子：名称 + 涨跌幅（按资金排时是净流入多少亿）；点了看这个板块的个股，悬停看另一个数。"""
+    pct, inflow = b.get("pct"), b.get("inflow")
     if flow:
-        cells = [name,
-                 tk.Label(row, text=fmt_inflow(b.get("inflow")), bg=BG, fg=color, font=(FONT, 9), width=16,
-                          anchor="w"),
-                 tk.Label(row, text=fmt_pct(pct), bg=BG, fg=pct_fg, font=(FONT, 8))]
+        num = "%+.1f亿" % (inflow / 1e8) if isinstance(inflow, (int, float)) else "-"
+        other = "涨跌 %s" % fmt_pct(pct)
     else:
-        cells = [name,
-                 tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 9), width=8, anchor="w"),
-                 tk.Label(row, text=fmt_inflow(b.get("inflow"), "主力"), bg=BG, fg=DETAIL_FG, font=(FONT, 8))]
-    row.bind("<Button-1>", lambda e: open_members(pet, b))
-    for x in cells:
-        x.pack(side="left")
+        num = fmt_pct(pct)
+        other = fmt_inflow(inflow, "主力") or "没有资金数据"
+    name = tk.Label(grid, text=b.get("name", "")[:6], bg=BG, fg=MSG_FG, font=(FONT, 9, "underline"),
+                    width=9, anchor="w", cursor="hand2")
+    val = tk.Label(grid, text=num, bg=BG, fg=color, font=(FONT, 9), width=8, anchor="w", cursor="hand2")
+    name.grid(row=r, column=c * 2, sticky="w", padx=(14 if c else 0, 0))
+    val.grid(row=r, column=c * 2 + 1, sticky="w")
+    for x in (name, val):
         x.bind("<Button-1>", lambda e: open_members(pet, b))
+    _hover(name, "%s · %s" % (b.get("name", ""), other))
 
 
 def _m_market(pet, body, w, head, title):
-    """全市场涨跌：家数、涨跌区间柱状图、涨停跌停数。柱状图不含涨跌停的票。"""
+    """全市场涨跌：家数、涨跌区间柱状图（不含涨跌停的票）、涨停跌停数。"""
     m = w.market
     if not m:
         tk.Label(body, text="行情源暂时连不上，拉到数据后自动显示", bg=BG, fg=DETAIL_FG,
                  font=(FONT, 8)).pack(anchor="w")
         return
     title.configure(text="全市涨跌（%s）" % time.strftime("%H:%M", time.localtime(m.get("at") or time.time())))
-    tk.Label(body, text="上涨 %d · 下跌 %d · 平 %d · 涨停 %d · 跌停 %d" % (
+    _hover(title, "柱状图按涨跌幅分组，不含涨停 / 跌停")
+    tk.Label(body, text="涨 %d · 跌 %d · 平 %d · 涨停 %d · 跌停 %d" % (
         m.get("up", 0), m.get("down", 0), m.get("flat", 0), m.get("limit_up", 0), m.get("limit_down", 0)),
         bg=BG, fg=MSG_FG, font=(FONT, 9)).pack(anchor="w")
     bars = m.get("buckets") or []
     if not bars:
         return
-    c = tk.Canvas(body, width=COL_W - 10, height=96, bg=BG, highlightthickness=0)
-    c.pack(anchor="w", pady=(4, 0))
-    base, top, gap = 78, 54, 6
+    c = tk.Canvas(body, width=COL_W - 10, height=76, bg=BG, highlightthickness=0)
+    c.pack(anchor="w", pady=(2, 0))
+    base, top, gap = 62, 44, 6
     bw = (COL_W - 14 - gap * (len(bars) - 1)) / len(bars)
     mx = max(b["count"] for b in bars) or 1
     for i, b in enumerate(bars):
@@ -602,19 +617,20 @@ def _m_market(pet, body, w, head, title):
         if h >= 1:
             c.create_rectangle(x, base - h, x + bw, base, fill=color, outline="")
         c.create_text(x + bw / 2, base - h - 6, text=str(b["count"]), fill=MSG_FG, font=(FONT, 7))
-        c.create_text(x + bw / 2, base + 10, text=b["label"], fill=DETAIL_FG, font=(FONT, 7))
-    tk.Label(body, text="柱状图按涨跌幅分组，不含涨停 / 跌停", bg=BG, fg=DETAIL_FG,
-             font=(FONT, 7)).pack(anchor="w")
+        c.create_text(x + bw / 2, base + 9, text=b["label"], fill=DETAIL_FG, font=(FONT, 7))
 
 
 def _m_extremes(pet, body, w, head, title):
-    """全市场严重异常波动（只看上涨）：接近 10 日 +100% / 30 日 +200% 的，和 10 日内已 2 次上涨异常波动的。"""
+    """全市场严重异常波动（只看上涨）：接近 10 日 +100% / 30 日 +200% 的，和 10 日内已 2 次上涨异常波动的。
+    口径说明放在标题的悬停提示里。"""
+    _hover(title, "交易所口径：10 日偏离累计 +100%、30 日 +200%、10 日内 3 次上涨异常波动"
+                  "（3 日偏离 +20%，创业板科创板 +30%）为严重异常波动")
     rows = w.extremes
     if not rows:
         tk.Label(body, text="全市场没有接近严重异常波动标准的", bg=BG, fg=DETAIL_FG,
                  font=(FONT, 8)).pack(anchor="w")
         return
-    for e in rows[:6]:
+    for e in rows[:5]:
         r = e["rules"][0]
         row = tk.Frame(body, bg=BG)
         row.pack(fill="x")
@@ -628,59 +644,68 @@ def _m_extremes(pet, body, w, head, title):
         else:
             text, fg = "已触发", TITLE_FG
         tk.Label(row, text=text, bg=BG, fg=fg, font=(FONT, 8)).pack(side="left")
-    tk.Label(body, text="交易所口径：10 日偏离累计 +100%、30 日 +200%、10 日内 3 次上涨异常波动"
-                        "（3 日偏离 +20%，创业板科创板 +30%）为严重异常波动",
-             bg=BG, fg=DETAIL_FG, font=(FONT, 7), wraplength=COL_W - 10, justify="left").pack(anchor="w")
+    if len(rows) > 5:
+        tk.Label(body, text="…还有 %d 只" % (len(rows) - 5), bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
 
 
 def _m_alerts(pet, body, w, head, title):
-    """最近的异动提醒（错过的气泡在这里回看）。"""
+    """最近的异动提醒（错过的气泡在这里回看）：一条一行，太长的截断，悬停看全文。"""
     if not w.alerts:
         tk.Label(body, text="今天还没有", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
         return
-    for t, text in list(w.alerts)[:6]:
-        tk.Label(body, text="%s  %s" % (t, text.replace("\n", " ")), bg=BG, fg=DETAIL_FG, font=(FONT, 8),
-                 wraplength=COL_W - 10, justify="left", anchor="w").pack(anchor="w")
+    for t, text in list(w.alerts)[:4]:
+        one = text.split("\n")[0]
+        lbl = tk.Label(body, text="%s  %s" % (t, one if len(one) <= 30 else one[:30] + "…"), bg=BG, fg=DETAIL_FG,
+                       font=(FONT, 8), anchor="w")
+        lbl.pack(anchor="w")
+        if one != text or len(one) > 30:
+            _hover(lbl, text)
 
 
-REGION_FG = {"国内": UP_FG, "美国": LINK_FG}
+REGION_FG = {"国内": MSG_FG, "美国": LINK_FG, "海外": DETAIL_FG, "全球": MINE_FG, "关注": MINE_FG}
 
 
 def _calendar_rows(box, cal, width, most=None):
-    """本周大事：按天分组，过去的灰掉，今天的高亮。cal 是 _calendar.Calendar。
+    """本周大事：一件一行，前面是哪天（同一天的只写一次），过去的灰掉，今天的高亮。cal 是 _calendar.Calendar。
     most：只列今天以后的前这么几件（盘面里地方小），其余提示去「日历」窗口看。"""
     events = cal.this_week() if cal else []
     more = 0
+    today = time.strftime("%Y-%m-%d")
     if most:
-        events = [e for e in events if e["end"] >= time.strftime("%Y-%m-%d")]
+        events = [e for e in events if e["end"] >= today]
         events, more = events[:most], max(len(events) - most, 0)
     if not events:
         tk.Label(box, text="还没有数据" if cal and not cal.updated else "这周没有挑出来的大事",
                  bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
         return
-    today = time.strftime("%Y-%m-%d")
+    grid = tk.Frame(box, bg=BG)
+    grid.pack(anchor="w")
     day = None
-    for e in events:
+    for r, e in enumerate(events):
         past = e["end"] < today
         if e["day"] != day:
             day = e["day"]
-            tk.Label(box, text=calendar.day_name(day), bg=BG,
+            tk.Label(grid, text=_short_day(day), bg=BG,
                      fg=TITLE_FG if day == today else FAINT_FG if past else DETAIL_FG,
-                     font=(FONT, 8, "bold" if day == today else "normal")).pack(anchor="w", pady=(3, 0))
-        row = tk.Frame(box, bg=BG)
-        row.pack(fill="x")
-        tk.Label(row, text=e["region"], bg=BG, fg=FAINT_FG if past else REGION_FG.get(e["region"], MINE_FG),
-                 font=(FONT, 8), width=4, anchor="w").pack(side="left")
-        tk.Label(row, text=calendar.line(e), bg=BG, fg=FAINT_FG if past else MSG_FG, font=(FONT, 9),
-                 wraplength=width - 50, justify="left", anchor="w").pack(side="left")
+                     font=(FONT, 8, "bold" if day == today else "normal"), width=6, anchor="w").grid(
+                row=r, column=0, sticky="w")
+        tk.Label(grid, text=calendar.line(e), bg=BG,
+                 fg=FAINT_FG if past else REGION_FG.get(e["region"], MSG_FG), font=(FONT, 9),
+                 wraplength=width - 60, justify="left", anchor="w").grid(row=r, column=1, sticky="w")
     if more:
         tk.Label(box, text="…还有 %d 件，菜单「股票 → 日历」看全部" % more, bg=BG, fg=DETAIL_FG,
                  font=(FONT, 8)).pack(anchor="w")
 
 
+def _short_day(day):
+    """今天 / 明天 / 周二 / 下周二 / 12-07（上周的）。"""
+    name = calendar.day_name(day)
+    return name.split("（")[0]
+
+
 def _m_calendar(pet, body, w, head, title):
     """本周大事（周五以后连下周）：国内外重磅会议、经济数据。数据和提醒见 _calendar.py。"""
-    _calendar_rows(body, getattr(w, "calendar", None), COL_W, most=8)
+    _calendar_rows(body, getattr(w, "calendar", None), COL_W, most=6)
 
 
 # 盘面的模块：名字 -> (标题, 画法)。加新模块 = 写一个 _m_xxx 再登记到这里
