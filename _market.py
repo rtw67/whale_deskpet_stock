@@ -406,6 +406,19 @@ def a_share(code):
     return None
 
 
+def hk_share(code):
+    """港股的写法 -> hk00883（五位）；不是港股返回 None。"""
+    c = str(code).strip().lower()
+    if c.startswith("hk") and c[2:].isdigit() and len(c[2:]) <= 5:
+        return "hk" + c[2:].zfill(5)
+    return None
+
+
+def quote_code(code):
+    """自选里的写法 -> 行情里用的键：A 股 sh603893 / sz000938，港股 hk00883；看不懂的 None。"""
+    return a_share(code) or hk_share(code)
+
+
 def _secid(code):
     return ("1." if code.startswith("sh") else "0.") + code[2:]
 
@@ -416,20 +429,22 @@ def _stock_limit(code, name):
 
 
 def fetch_stock_quotes(proxy, codes):
-    """自选股实时行情 -> {sh603893: {name, price, pct, amount, ratio}}。东财 -> 腾讯。
-    ratio 是量比（今天的每分钟成交量 / 过去几天平均），东财腾讯都有；拿不到就是 None。"""
+    """自选股实时行情 -> {sh603893 / hk00883: {name, price, pct, amount, ratio}}。东财 -> 腾讯。
+    ratio 是量比（今天的每分钟成交量 / 过去几天平均），A 股东财腾讯都有；港股没有（None）。
+    港股成交额是港元；腾讯用 r_hk 实时行情（不带 r_ 的是延时 15 分钟）。"""
     want = {}
     for c in codes:
-        a = a_share(c)
+        a = quote_code(c)
         if a:
             want[a[2:]] = a
     if not want:
         return {}
+    out = {}
     try:
         q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f3,f6,f10,f12,f14,f15,f16,f124",
-                                    "secids": ",".join(_secid(c) for c in want.values())})
+                                    "secids": ",".join("116." + c[2:] if c.startswith("hk") else _secid(c)
+                                                       for c in want.values())})
         rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
-        out = {}
         for r in rows:
             code = want.get(str(r.get("f12")))
             if not code:
@@ -438,13 +453,13 @@ def fetch_stock_quotes(proxy, codes):
             out[code] = {"name": r.get("f14") or code, "price": r.get("f2"), "pct": r.get("f3"),
                          "amount": r.get("f6"), "high": r.get("f15"), "low": r.get("f16"),
                          "ratio": ratio if isinstance(ratio, (int, float)) else None}
-        if out:
-            return out
     except net.ERRORS:
         pass
-    out = {}
-    try:
-        for code, d in qq_quotes(proxy, list(want.values())).items():
+    miss = [c for c in want.values() if c not in out or not isinstance(out[c].get("price"), (int, float))]
+    if not miss:
+        return out
+    try:                                            # 东财断了、或者有几只没给（港股有时不给）：腾讯补
+        for code, d in qq_quotes(proxy, ["r_" + c if c.startswith("hk") else c for c in miss]).items():
             out[code] = {"name": d["name"], "price": d["price"], "pct": d["pct"], "amount": d["amount"],
                          "high": d.get("high"), "low": d.get("low"), "ratio": d.get("ratio")}
     except net.ERRORS:
@@ -904,7 +919,8 @@ def _qq_days(proxy, code):
 
 
 def qq_quotes(proxy, codes):
-    """腾讯实时行情 -> {sh000001: {...}}。GBK；字段 1 名称、3 现价、30 时间、32 涨跌幅、37 成交额（万元）。"""
+    """腾讯实时行情 -> {sh000001: {...}}。GBK；字段 1 名称、3 现价、30 时间、32 涨跌幅、37 成交额（万元）。
+    港股（hk00883 / 实时的 r_hk00883，键都是 hk00883）：时间写成 2026/12/11 13:13:37，成交额就是港元，49 不是量比。"""
     raw = net.get_bytes("https://qt.gtimg.cn/q=" + ",".join(codes), proxy)
     out = {}
     for line in raw.decode("gb18030", "replace").splitlines():
@@ -914,11 +930,12 @@ def qq_quotes(proxy, codes):
         f = line.split('"')[1].split("~")
         if len(f) < 38:
             continue
+        hk = code.startswith("hk")
         try:
-            at = time.mktime(time.strptime(f[30], "%Y%m%d%H%M%S"))
-            ratio = float(f[49]) if len(f) > 49 and f[49] else None      # 量比
+            at = time.mktime(time.strptime(f[30], "%Y/%m/%d %H:%M:%S" if hk else "%Y%m%d%H%M%S"))
+            ratio = float(f[49]) if not hk and len(f) > 49 and f[49] else None      # 量比
             out[code] = {"name": f[1], "price": float(f[3]), "pct": float(f[32]),
-                         "amount": float(f[37]) * 1e4, "at": int(at),
+                         "amount": float(f[37]) * (1 if hk else 1e4), "at": int(at),
                          "high": float(f[33]) if f[33] else None,
                          "low": float(f[34]) if f[34] else None,
                          "ratio": ratio if ratio and 0 < ratio < 1000 else None}

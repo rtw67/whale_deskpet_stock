@@ -382,7 +382,7 @@ def _m_mine(pet, body, w, head, title):
     tiers = lookup.tiers()
     rows = []
     for code in codes:
-        q = w.stocks.get(market.a_share(code) or "") or {}
+        q = w.stocks.get(market.quote_code(code) or "") or {}
         name = q.get("name") or lookup.name_of(c, code) or code
         pct, price = q.get("pct"), q.get("price")
         row = tk.Frame(body, bg=BG, cursor="sb_v_double_arrow")
@@ -459,7 +459,7 @@ def _drag_rows(pet, w, rows, codes):
 
 def _remove_mine(pet, w, code):
     lookup.toggle(pet, code, False)
-    w.stocks.pop(market.a_share(code) or "", None)
+    w.stocks.pop(market.quote_code(code) or "", None)
     _render_board(pet, w)
 
 

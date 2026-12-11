@@ -61,7 +61,7 @@ class Watcher(Poller):
         self.market = None                     # 全市场涨跌家数、分布、涨跌停（盘面看，不提醒）
         self.market_at = 0.0
         self.etfs = []                         # 国家队 ETF 的最近一次快照
-        self.stocks = {}                       # 自选股实时行情 {sh603893: {...}}
+        self.stocks = {}                       # 自选股实时行情 {sh603893 / hk00883: {...}}
         self.stock_hist = deque(maxlen=12)     # [(t, {代码: 涨跌幅})]，算 5 分钟急涨急跌
         self.extremes = []                     # 自选股里接近严重异常波动标准的（盘面看 + 提醒）
         self.ext_at = 0.0
@@ -281,7 +281,7 @@ class Watcher(Poller):
             name, pct, ratio = q.get("name") or code[2:], q.get("pct"), q.get("ratio")
             if not isinstance(pct, (int, float)):
                 continue
-            lim = market._stock_limit(code, name)
+            lim = 999 if code.startswith("hk") else market._stock_limit(code, name)   # 港股没有涨跌停
             if pct >= lim - 0.3 and ("stock-lim", code, "u") not in self.crossed:
                 self.crossed.add(("stock-lim", code, "u"))
                 self._alert("stock-lim:%s" % code, now, "自选「%s」涨停 %+.2f%%" % (name, pct), urgent=True)
