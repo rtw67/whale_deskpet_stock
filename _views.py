@@ -192,7 +192,7 @@ def _render_fin(pet):
 BOARD = "stock-board"
 COL_W, BOARD_GAP = 380, 16          # 每一栏的宽度、两栏中间的空隙
 LAYOUT_FILE = "stock_board_layout.json"
-DEFAULT_LAYOUT = {"left": ["index", "mine", "volume", "boards"], "right": ["market", "extremes", "alerts", "calendar"]}
+DEFAULT_LAYOUT = {"left": ["index", "world", "mine", "volume", "boards"], "right": ["market", "extremes", "alerts", "calendar"]}
 
 
 def open_board(pet, w):
@@ -366,6 +366,28 @@ def _m_index(pet, body, w, head, title):
         tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
                  font=(FONT, 10), width=9, anchor="w").pack(side="left")
         tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 10), width=8, anchor="w").pack(side="left")
+
+
+def _m_world(pet, body, w, head, title):
+    """外盘：恒生、恒生科技、日经、KOSPI、纳指期货。不是今天的行情（休市 / 还没开）标上日期、灰着显示。"""
+    if not w.world:
+        tk.Label(body, text="还没有数据，点「刷新」拉一次", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
+        return
+    title.configure(text="外盘（%s）" % w.world_source)
+    today = time.strftime("%Y-%m-%d")
+    for i in w.world:
+        row = tk.Frame(body, bg=BG)
+        row.pack(fill="x")
+        pct, price, at = i.get("pct"), i.get("price"), i.get("at")
+        stale = not at or time.strftime("%Y-%m-%d", time.localtime(at)) != today
+        color = FAINT_FG if stale else UP_FG if (pct or 0) >= 0 else DOWN_FG
+        tk.Label(row, text=i["name"], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8, anchor="w").pack(side="left")
+        tk.Label(row, text="%.2f" % price if isinstance(price, (int, float)) else "-", bg=BG, fg=color,
+                 font=(FONT, 10), width=9, anchor="w").pack(side="left")
+        tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 10), width=8, anchor="w").pack(side="left")
+        if at:
+            tk.Label(row, text=time.strftime("%m-%d" if stale else "%H:%M", time.localtime(at)), bg=BG,
+                     fg=DETAIL_FG, font=(FONT, 8)).pack(side="left")
 
 
 def _m_mine(pet, body, w, head, title):
@@ -664,6 +686,7 @@ def _m_calendar(pet, body, w, head, title):
 # 盘面的模块：名字 -> (标题, 画法)。加新模块 = 写一个 _m_xxx 再登记到这里
 MODULES = {
     "index": ("指数", _m_index),
+    "world": ("外盘", _m_world),
     "mine": ("自选", _m_mine),
     "volume": ("量能", _m_volume),
     "boards": ("板块", _m_boards),

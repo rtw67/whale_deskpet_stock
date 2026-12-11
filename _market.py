@@ -117,6 +117,55 @@ def fetch_indexes(proxy):
         return _sina_indexes(proxy), "新浪"
 
 
+# 外盘：(显示名, 东财 secid, 新浪代码)。纳指期货是 CME 小型纳指（NQ）当月连续，亚洲时段也在交易，看美股情绪用
+GLOBAL = (("恒生指数", "100.HSI", "rt_hkHSI"), ("恒生科技", "124.HSTECH", "rt_hkHSTECH"),
+          ("日经225", "100.N225", "b_NKY"), ("韩国KOSPI", "100.KS11", "b_KOSPI"),
+          ("纳指期货", "103.NQ00Y", "hf_NQ"))
+
+
+def fetch_global(proxy):
+    """港股、日韩指数、纳指期货 -> ([{name, price, pct, at}], 来源)。东财 -> 新浪。at 是行情时间（时间戳）。"""
+    try:
+        q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f3,f12,f13,f124",
+                                    "secids": ",".join(s for _, s, _ in GLOBAL)})
+        rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
+        got = {"%s.%s" % (r.get("f13"), r.get("f12")): r for r in rows}
+        out = [{"name": n, "price": got[s].get("f2"), "pct": got[s].get("f3"), "at": got[s].get("f124")}
+               for n, s, _ in GLOBAL if s in got and isinstance(got[s].get("f2"), (int, float))]
+        if out:
+            return out, "东财"
+    except net.ERRORS:
+        pass
+    return _sina_global(proxy), "新浪"
+
+
+def _sina_global(proxy):
+    """新浪：港股 rt_hk（开盘 2、昨收 3、最新价 6、涨跌幅 8、日期 17、时间 18），日韩 b_（价 1、涨跌幅 3、日期 6、时间 7），
+    期货 hf_（价 0、昨结算 7、日期 12、时间 6）。时间都是北京时间。"""
+    raw = net.get_bytes("https://hq.sinajs.cn/list=" + ",".join(c for _, _, c in GLOBAL), proxy, headers=SINA_REF)
+    text = raw.decode("gb18030", "replace")
+    out = []
+    for name, _, code in GLOBAL:
+        m = re.search(r'hq_str_%s="([^"]*)"' % code, text)
+        f = m.group(1).split(",") if m else []
+        try:
+            if code.startswith("rt_hk"):
+                price, pct, when = float(f[6]), float(f[8]), f[17] + " " + f[18]
+            elif code.startswith("b_"):
+                price, pct, when = float(f[1]), float(f[3]), f[6] + " " + f[7]
+            else:
+                price, when = float(f[0]), f[12] + " " + f[6]
+                pct = (price / float(f[7]) - 1) * 100 if float(f[7]) else None
+            at = time.mktime(time.strptime(when.replace("/", "-")[:19], "%Y-%m-%d %H:%M:%S"
+                                           if when.count(":") == 2 else "%Y-%m-%d %H:%M"))
+        except (ValueError, IndexError, ZeroDivisionError):
+            continue
+        out.append({"name": name, "price": price, "pct": round(pct, 2) if pct is not None else None, "at": int(at)})
+    if not out:
+        raise OSError("新浪没返回外盘")
+    return out
+
+
 def _ths_index(proxy, code):
     d = ths_realhead(proxy, code)
     at = time.mktime(time.strptime(d["time"][:19], "%Y-%m-%d %H:%M:%S"))

@@ -52,6 +52,8 @@ class Watcher(Poller):
         self.source = ""                       # 板块数据来自哪（东财 / 新浪）
         self.idx_source = ""                   # 指数来自哪（东财 / 同花顺 / 腾讯 / 新浪）
         self.idx = []                          # 最近一次快照（给盘面窗口看）
+        self.world = []                        # 外盘：港股、日韩、纳指期货（只在盘面看）
+        self.world_source = ""
         self.boards = []
         self.low_boards = []
         self.flow_in = []                      # 主力净流入最多 / 流出最多的行业板块（只有东财有）
@@ -102,6 +104,10 @@ class Watcher(Poller):
         proxy = cfg.get("proxy") or ""
         res = {}
         res["idx"], res["idx_src"] = market.fetch_indexes(proxy)
+        try:
+            res["world"], res["world_src"] = market.fetch_global(proxy)
+        except net.ERRORS:
+            pass                                                   # 拉不到就先用上一次的
         res["boards"], res["source"] = market.fetch_boards(proxy, limit=50)
         if cfg.get("watch_concepts"):
             res["boards"] += market.fetch_boards(proxy, limit=30, concept=True)[0]
@@ -176,6 +182,8 @@ class Watcher(Poller):
             self.board_hist.clear()
         idx = res.get("idx") or []
         self.idx, self.boards, self.low_boards = idx, res.get("boards") or [], res.get("low") or []
+        if res.get("world"):
+            self.world, self.world_source = res["world"], res["world_src"]
         self.flow_in, self.flow_out = res.get("flow_in") or [], res.get("flow_out") or []
         self.flow_source = res.get("flow_src") or ""
         if res.get("market"):
