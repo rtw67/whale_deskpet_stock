@@ -11,6 +11,7 @@ SCOPE = "market"
 PERIOD = "day"
 WEIGHT = 1
 LABEL = "回踩"
+ICON = "pullback"
 TIP = "缩量回踩"
 MAX_CHECK = 500                   # 涨跌都不大的票多，名额放宽
 

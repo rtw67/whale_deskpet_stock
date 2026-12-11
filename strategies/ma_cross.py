@@ -7,6 +7,7 @@ SCOPE = ("watch", "market")
 PERIOD = "tier"
 WEIGHT = 2                        # 综合打分时的分量（趋势信号，分量重）
 LABEL = "金叉"
+ICON = "cross"
 
 
 def prefilter(row):

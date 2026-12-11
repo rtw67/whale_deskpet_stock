@@ -23,6 +23,7 @@
         return row["pct"] >= 5       # row: code（六位）、name、pct（今日涨跌幅）、change60（60 日涨跌幅，可能 None）、price
     LABEL = "强势"                   # 「选股」菜单泡泡上的字（2~3 个字），默认取 TITLE 前两个字
     TIP = "强势选股"                 # 悬停说明（最多 4 个字），默认取 TITLE 前四个字
+    ICON = "trend"                  # 可选：菜单图标，icons/menu_<名字>.png（默认 screen）
     SCHEDULE = "15:10"              # 可选：每个交易日这个点之后自动跑一次（不写就只在菜单里手动跑）
     MAX_CHECK = 200                 # 可选：最多精算几只（默认 200）
     MENU = False                    # 可选：不进「选股 → 技术」菜单

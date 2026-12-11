@@ -11,6 +11,7 @@ SCOPE = "market"
 PERIOD = "day"
 WEIGHT = 1
 LABEL = "底量"
+ICON = "bottom"
 TIP = "底部放量"
 
 

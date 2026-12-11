@@ -10,6 +10,7 @@ SCOPE = "market"
 PERIOD = "day"
 WEIGHT = 1
 LABEL = "多头"
+ICON = "bull"
 TIP = "多头排列"
 
 

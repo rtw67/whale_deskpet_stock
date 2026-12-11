@@ -12,6 +12,7 @@ SCOPE = "market"
 PERIOD = "day"
 WEIGHT = 2
 LABEL = "新高"
+ICON = "newhigh"
 TIP = "放量突破"
 # SCHEDULE = "14:50"              # 想每个交易日自动跑一次就打开这行
 
