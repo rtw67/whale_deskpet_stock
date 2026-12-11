@@ -97,8 +97,10 @@ desktop-pet 的 config.json 里：
     screen_universe      "all"     选股范围：A500 / 沪深300 / 中证500 / 中证800 / 中证1000 / 上证50 / 指数代码 / all。
                                    自定的全市场策略和 DSA 的选股都只在这些成分股里选（不看小盘股就填 A500）；
                                    成分股从中证指数官网拉，存在 data/stock_universe_<指数>.json，一周更新一次
-    screen_at            "14:40"   每个交易日这个点把所有全市场策略在选股范围里跑一遍，合成一张「今日关注」报告
-                                   （被几个策略同时选中的排前面），跑完冒气泡；空字符串 = 不自动跑
+    screen_at            "14:40"   每个交易日这个点出「今日关注」：选股范围（all 按 A500）按 8 个量价因子打分，
+                                   列出避雷（最差 10%，之后两周平均跑输约 1%）、稳健池（前 50，少换手），
+                                   自选股掉进避雷冒气泡；盘面自选后面显示因子分（1~10 档）。空字符串 = 不自动跑。
+                                   回测和因子说明见 _factor.py
     strategy_dirs        []        自己写的策略放哪些目录（内置的在扩展的 strategies/ 里）
     strategies           {}        开关某条策略：{"rsi": false}
                                    内置：均线金叉死叉、20 均线、MACD 金叉死叉、RSI 超买超卖、KDJ J 值（盯自选），
@@ -131,7 +133,7 @@ desktop-pet 的 config.json 里：
 同目录下（下划线开头的，框架不当扩展加载）：
     _common.py  后台轮询底子、金额写法、界面常量、存档     _market.py  行情数据源
     _watch.py   盯盘提醒        _news.py    资讯        _shares.py  ETF 份额      _fin.py  财报
-    _calendar.py 本周大事（财经日历）
+    _calendar.py 本周大事（财经日历）   _factor.py  今日关注（量价因子打分）
     _dsa.py     拉起 DSA / 选股、收报告、存报告           _lookup.py  「自选」窗口   _views.py  其他窗口
 
 股市有风险，DSA 的报告只是大模型写的参考，不是投资建议。
@@ -184,7 +186,8 @@ def _parts(pet):
             pet, data_path("stock_etf_shares.json"), lambda p: load_json(p, {}), save_json,
             lambda title, md, bubble: dsa.store_report(pet, {"title": title, "content": md}, bubble))
         _s["market"] = strategy.MarketRunner(
-            pet, lambda title, md, bubble: dsa.store_report(pet, {"title": title, "content": md}, bubble))
+            pet, lambda title, md, bubble: dsa.store_report(pet, {"title": title, "content": md}, bubble),
+            lambda: dsa.watchlist(pet.ext_cfg(NAME)))
         _s["calendar"] = calendar.Calendar(pet)
         _s["watch"].calendar = _s["calendar"]          # 盘面「本周大事」模块从盯盘这里拿
     return _s
@@ -249,12 +252,11 @@ def _toggle_watch(pet):
 
 
 def _screen_entries(pet, p):
-    """「选股」子菜单：「关注」（所有全市场策略合成今日关注）、「技术」（自定策略里能全市场跑的，
+    """「选股」子菜单：「关注」（今日关注：因子打分出避雷 + 稳健池，_factor.py）、「技术」（自定策略里能全市场跑的，
     strategies/*.py，SCOPE 含 market，MENU = False 的不列）、DSA 自带的。都只在 screen_universe 的范围里选。"""
     c = pet.ext_cfg(NAME)
     mods = [m for m in strategy.load(c, pet.log) if "market" in strategy.scopes(m)]
-    daily = [{"label": "关注", "tip": "今日关注", "icon": "screen",
-              "cb": lambda: p["market"].run_daily(c, mods)}] if mods else []
+    daily = [{"label": "关注", "tip": "今日关注", "icon": "screen", "cb": lambda: p["market"].run_daily(c)}]
     mine = [{"label": strategy.label(m), "tip": strategy.tip(m), "icon": "screen",
              "cb": lambda m=m: p["market"].run(m, c.get("proxy") or "")}
             for m in mods if getattr(m, "MENU", True)]

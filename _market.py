@@ -605,6 +605,56 @@ def _bars(proxy, code, period="day", n=70):
     raise OSError("%s 的 %s 拉不到" % (code, PERIOD_NAME.get(period, period)))
 
 
+def day_ohlc(proxy, code, n=90):
+    """日 K 带开盘价 -> [(YYYYMMDD, 开, 收, 高, 低, 成交量)]，新的在后（盘中最后一根是今天正在走的）。因子打分用。
+    东财 -> 同花顺 -> 腾讯（两个域名）-> 新浪（不复权，窗口里有除权会有一个跳空，只作最后的备用）。"""
+    def em():
+        q = urllib.parse.urlencode({"secid": _secid(code), "klt": 101, "fqt": 1, "lmt": n, "end": "20500101",
+                                    "fields1": "f1,f2,f3", "fields2": "f51,f52,f53,f54,f55,f56"})
+        d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/kline/get?" + q,
+                                          proxy, retry=False))
+        rows = ((d or {}).get("data") or {}).get("klines") or []
+        return [(_bar_key(f[0]), float(f[1]), float(f[2]), float(f[3]), float(f[4]), _num(f[5]))
+                for f in (r.split(",") for r in rows) if len(f) >= 6]
+
+    def ths():
+        d = _ths("line/%s/01/last.js" % _ths_code(code), proxy)
+        bars = [(_bar_key(f[0]), float(f[1]), float(f[4]), float(f[2]), float(f[3]), _num(f[5]))
+                for f in (p.split(",") for p in (d.get("data") or "").split(";")) if len(f) >= 6]
+        try:
+            t = _ths("line/%s/01/today.js" % _ths_code(code), proxy).get(_ths_code(code)) or {}
+            if t.get("1") and t.get("11") and (not bars or bars[-1][0] < t["1"]):
+                bars.append((t["1"], float(t["7"]), float(t["11"]), float(t["8"]), float(t["9"]), _num(t.get("13"))))
+        except (net.ERRORS + (ValueError, KeyError)):
+            pass
+        return bars[-n:]
+
+    def qq(host):
+        def get():
+            d = net.get_json("https://%s/appstock/app/fqkline/get?param=%s,day,,,%d,qfq" % (host, code, n), proxy)
+            data = (d.get("data") or {}).get(code) or {}
+            rows = data.get("qfqday") or data.get("day") or []
+            return [(_bar_key(b[0]), float(b[1]), float(b[2]), float(b[3]), float(b[4]), _num(b[5]))
+                    for b in rows if len(b) >= 6]
+        return get
+
+    def sina():
+        q = urllib.parse.urlencode({"symbol": code, "scale": 240, "ma": "no", "datalen": n})
+        rows = net.get_json("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?" + q,
+                            proxy)
+        return [(_bar_key(r["day"]), float(r["open"]), float(r["close"]), float(r["high"]), float(r["low"]),
+                 _num(r.get("volume"))) for r in rows or []]
+
+    for get in (em, ths, qq("web.ifzq.gtimg.cn"), qq("proxy.finance.qq.com/ifzqgtimg"), sina):
+        try:
+            bars = get()
+        except (net.ERRORS + (ValueError, KeyError, IndexError)):
+            continue
+        if len(bars) >= n * 0.8 and all(b[1] > 0 and b[2] > 0 for b in bars):
+            return bars
+    raise OSError("%s 的日 K 拉不到" % code)
+
+
 # ---------------------------------------------------------------------- K 线最后一根
 def _num(v):
     try:

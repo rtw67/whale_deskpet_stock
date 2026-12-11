@@ -15,6 +15,7 @@ from deskpet.util import data_path, load_json, save_json
 
 import _calendar as calendar
 import _dsa as dsa
+import _factor as factor
 import _fin as fin
 import _lookup as lookup
 import _market as market
@@ -426,6 +427,8 @@ def _m_mine(pet, body, w, head, title):
         tk.Label(body, text="还没有自选，点「管理」加", bg=BG, fg=DETAIL_FG, font=(FONT, 8)).pack(anchor="w")
         return
     tiers = lookup.tiers()
+    last = factor.latest()                       # 今日关注的因子分（最近 4 天内打的才显示）
+    fac = last.get("scores") or {} if time.time() - last.get("at", 0) < 4 * 86400 else {}
     rows = []
     for code in codes:
         q = w.stocks.get(market.quote_code(code) or "") or {}
@@ -442,6 +445,14 @@ def _m_mine(pet, body, w, head, title):
         tk.Label(row, text=fmt_pct(pct), bg=BG, fg=color, font=(FONT, 9), width=8, anchor="w").pack(side="left")
         tk.Label(row, text=lookup.TIER_NAME[tiers.get(code.lower(), "daily")][1:], bg=BG, fg=DETAIL_FG,
                  font=(FONT, 8), width=2, anchor="w").pack(side="left")
+        a = market.a_share(code)
+        f = fac.get(a[2:]) if a else None
+        lab = tk.Label(row, text="%d" % f["d"] if f else "", bg=BG, fg=AVOID_FG if f and f["p"] < factor.AVOID
+                       else DETAIL_FG, font=(FONT, 8), width=2, anchor="e")
+        lab.pack(side="left")
+        if f:
+            _hover(lab, "因子分 %d/10%s" % (f["d"], "（避雷：%s）" % "、".join(f["bad"][:3]) if f["p"] < factor.AVOID
+                                           else "（%s）" % "、".join(f["bad"][:2]) if f["bad"] else ""))
         x = tk.Label(row, text="×", bg=BG, fg=DETAIL_FG, font=(FONT, 9), cursor="hand2")
         x.pack(side="left", padx=(6, 0))
         x.bind("<Button-1>", lambda e, code=code: _remove_mine(pet, w, code))
@@ -449,6 +460,7 @@ def _m_mine(pet, body, w, head, title):
 
 
 DRAG_HOT = "#3a4766"
+AVOID_FG = "#ffa94d"                 # 因子分掉进避雷区的自选（橙色，红绿留给涨跌）
 
 
 def _drag_rows(pet, w, rows, codes):
