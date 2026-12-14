@@ -318,6 +318,8 @@ def _chat_stock_line(code, view, fac, quote):
     parts.append("DSA %s %s：%s" % (view["day"][5:], view["verdict"], view["decision"][:30]) if view else "没有 DSA 分析")
     if fac:
         parts.append("因子 %d 档%s" % (fac["d"], "（避雷）" if fac["p"] < factor.AVOID else ""))
+    elif code.lower().startswith("hk"):
+        parts.append("因子分港股不适用")
     return "  - " + "｜".join(parts)
 
 
@@ -389,7 +391,7 @@ def _chat_quote(pet, text):
                 f = "因子分算不出来：%s" % exc
         out.append(f)
     else:
-        out.append("港股 / 北交所没有因子分")
+        out.append("因子分：" + (factor.HK_NOTE if code.lower().startswith("hk") else "北交所没有"))
     v = dsa.stock_views().get(code.lower())
     out.append("DSA %s：%s；%s；空仓：%s；持仓：%s" % (v["day"], v["verdict"], v["decision"], v["empty"], v["hold"])
                if v else "最近 10 天没有 DSA 分析（可以用「股票分析」跑一次）")
@@ -566,6 +568,7 @@ def chat_help(pet):
         "- 稳健池：A500 里按「防守综合」（低波动 + 低贝塔 + 8 因子）打分，照 Qlib 的 TopkDropout 拿 50 只，"
         "每 20 个交易日调一次、最多换 5 只。回测 2017~2021 年化 +5.0%、2022~2026 +4.7%，回撤约 -18%~-25%，"
         "夏普约 0.23，比大盘股等权稳得多，但不是高夏普、大盘跌的年份也亏。不主动推送，问的时候用「稳健池」工具看。\n"
+        "- 港股没有因子分：港股通 550 只十年回测里，这套避雷不成立，按港股规律重选也太弱，所以不打分。\n"
         "- 因子分：每个交易日 14:40 给自选在 A500 里按 8 个量价因子排 1~10 档；1 档 = 避雷（近期过热，"
         "回测之后两周平均跑输约 1%，十年每年都成立），其他档位差别不大。研究结论：经典技术形态（突破、金叉、放量）"
         "回测跑不赢平均，择时（均线、量能、RSRS 等）不稳定，所以不出全市场买入提示。\n"

@@ -449,9 +449,12 @@ def _m_mine(pet, body, w, head, title):
                  font=(FONT, 8), width=2, anchor="w").pack(side="left")
         a = market.a_share(code)
         f = fac.get(a[2:]) if a else None
-        lab = tk.Label(row, text="%d" % f["d"] if f else "", bg=BG, fg=AVOID_FG if f and f["p"] < factor.AVOID
-                       else DETAIL_FG, font=(FONT, 8), width=2, anchor="e")
+        hk = str(code).lower().startswith("hk")
+        lab = tk.Label(row, text="%d" % f["d"] if f else "-" if hk else "", bg=BG,
+                       fg=AVOID_FG if f and f["p"] < factor.AVOID else DETAIL_FG, font=(FONT, 8), width=2, anchor="e")
         lab.pack(side="left")
+        if hk:
+            _hover(lab, "因子分：" + factor.HK_NOTE)
         if f:
             _hover(lab, "因子分 %d/10%s" % (f["d"], "（避雷：%s）" % "、".join(f["bad"][:3]) if f["p"] < factor.AVOID
                                            else "（%s）" % "、".join(f["bad"][:2]) if f["bad"] else ""))
