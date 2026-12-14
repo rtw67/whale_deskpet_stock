@@ -821,58 +821,167 @@ def _render_members(pet):
             a.bind("<Button-1>", lambda e, code=code: (lookup.toggle(pet, code, True), _render_members(pet)))
 
 
-# ---------------------------------------------------------------------- 分时
+# ---------------------------------------------------------------------- 分时 / K 线
 MINUTES = "stock-minutes"
 CH_W, CH_PRICE, CH_VOL, CH_PAD = LOOK_W, 210, 56, 46      # 画布宽、价格区高、成交额区高、左右留给刻度的宽
 PRICE_FG, AVG_FG = "#e6e6e6", MINE_FG                      # 价格线白、均价线黄（和行情软件一样）
+VIEWS = (("min", "分时"), ("day", "日K"), ("week", "周K"), ("month", "月K"))
+K_BARS = {"day": (180, 120), "week": (160, 100), "month": (120, 80)}   # 拉多少根（前面的给均线热身）、画多少根
+MA_LINES = ((5, "#e6e6e6"), (10, MINE_FG), (20, "#c792ea"), (60, "#8ec5ff"))
 
 
-def open_minutes(pet, code, name):
-    """一只股票的分时（自选、板块个股里点名称打开）：价格线、均价线、昨收、每分钟成交额；鼠标移上去看那一分钟。
-    盘中每分钟自己刷新；休市时是最近一个交易日。已经开着就换成这只。"""
+def open_minutes(pet, code, name, view="min"):
+    """一只股票的行情窗口（自选、板块个股、指数里点名称打开）：上面是现价和详细报价（今开、高低、换手、量比、
+    市盈率、市净率、总市值）、因子分和最近的 DSA 结论；下面切「分时 / 日K / 周K / 月K」，切到哪个才拉哪个，拉过的留着。
+    分时：价格线、均价线、昨收、每分钟成交额，盘中每分钟自己刷新；K 线：蜡烛、MA5/10/20/60、成交量。
+    鼠标移上去看那一分钟 / 那一根。已经开着就换成这只。"""
     def build(top, body, head):
-        link(head, "刷新", lambda: _load_minutes(pet))
+        link(head, "刷新", lambda: _load_view(pet, force=True))
+        tabs = tk.Frame(body, bg=BG)
+        tabs.pack(fill="x", padx=10, pady=(0, 2))
+        tab_labels = {}
+        for key, text in VIEWS:
+            lab = tk.Label(tabs, text=text, bg=BG, font=(FONT, 9), cursor="hand2", padx=6)
+            lab.pack(side="left")
+            lab.bind("<Button-1>", lambda e, k=key: _switch_view(pet, k))
+            tab_labels[key] = lab
         title = tk.Label(body, bg=BG, fg=TITLE_FG, font=(FONT, 10, "bold"), anchor="w")
         title.pack(fill="x", padx=10)
+        detail = tk.Label(body, bg=BG, fg=MSG_FG, font=(FONT, 8), anchor="w", justify="left", wraplength=CH_W)
+        detail.pack(fill="x", padx=10)
+        extra = tk.Label(body, bg=BG, fg=DETAIL_FG, font=(FONT, 8), anchor="w", justify="left", wraplength=CH_W)
+        extra.pack(fill="x", padx=10)
         info = tk.Label(body, bg=BG, fg=DETAIL_FG, font=(FONT, 8), anchor="w")
         info.pack(fill="x", padx=10)
         cv = tk.Canvas(body, width=CH_W, height=CH_PRICE + CH_VOL + 30, bg=BG, highlightthickness=0)
         cv.pack(padx=10, pady=(2, 10))
-        cv.bind("<Motion>", lambda e: _minutes_cross(e.x))
-        cv.bind("<Leave>", lambda e: _minutes_cross(None))
-        _w[MINUTES] = {"title": title, "info": info, "cv": cv}
+        cv.bind("<Motion>", lambda e: _chart_cross(e.x))
+        cv.bind("<Leave>", lambda e: _chart_cross(None))
+        _w[MINUTES] = {"title": title, "detail": detail, "extra": extra, "info": info, "cv": cv, "tabs": tab_labels}
 
-        def tick():                                  # 这只票的交易时间里每分钟拉一次（港股开到 16:00）
+        def tick():                                  # 分时：这只票的交易时间里每分钟拉一次（港股开到 16:00）
             win = _w.get(MINUTES) or {}
+            if win.get("view") != "min":
+                return
             sessions = market.SESSIONS_HK if win.get("code", "").startswith("hk") else market.SESSIONS_A
             hm = time.strftime("%H%M")
             trading = time.localtime().tm_wday < 5 and any(a <= hm <= b for a, b in sessions)
             if trading and time.time() - win.get("at", 0) >= 60 and not win.get("busy"):
-                _load_minutes(pet)
+                _load_view(pet, force=True)
 
         _every_second(top, tick)
 
-    single_panel(pet, MINUTES, "分时", build)
-    _w[MINUTES].update(code=code, name=name, data=None, err="", at=0)
-    _render_minutes()
-    _load_minutes(pet)
+    single_panel(pet, MINUTES, "行情", build)
+    _w[MINUTES].update(code=code, name=name, view=view, cache={}, quote=None, err="", at=0, busy=False)
+    _render_view()
+    _load_quote(pet)
+    _load_view(pet)
 
 
-def _load_minutes(pet):
+def _switch_view(pet, view):
+    if not panel_alive(MINUTES) or _w[MINUTES]["view"] == view:
+        return
+    _w[MINUTES].update(view=view, err="")
+    _render_view()
+    _load_view(pet)                                  # 拉过的不再拉（刷新才重拉）
+
+
+def _load_view(pet, force=False):
+    """拉当前这一页（分时 / 日 K / 周 K / 月 K）的数据；缓存里有、又不是刷新就不拉。"""
     if not panel_alive(MINUTES):
         return
     win = _w[MINUTES]
-    code, token = win["code"], time.time()
+    code, view, token = win["code"], win["view"], time.time()
+    if view in win["cache"] and not force:
+        return
+    if force:
+        _load_quote(pet)
     win.update(busy=True, token=token, at=time.time())
     proxy = pet.ext_cfg(NAME).get("proxy") or ""
+    if view == "min":
+        fetch = lambda: market.stock_minutes(proxy, code)               # noqa: E731
+    else:
+        fetch = lambda: market.kline(proxy, code, view, K_BARS[view][0])  # noqa: E731
 
     def done(res, exc):
-        if not panel_alive(MINUTES) or _w[MINUTES].get("token") != token:      # 换了股票 / 关了：这份作废
+        if not panel_alive(MINUTES) or _w[MINUTES].get("token") != token:      # 换了股票 / 页 / 关了：这份作废
             return
-        win.update(busy=False, data=res if exc is None else win.get("data"), err=str(exc)[:100] if exc else "")
-        _render_minutes()
+        win["busy"] = False
+        if exc is None:
+            win["cache"][view] = res
+        win["err"] = str(exc)[:100] if exc else ""
+        _render_view()
 
-    pet.run_bg(lambda: market.stock_minutes(proxy, code), done)
+    _render_view()
+    pet.run_bg(fetch, done)
+
+
+def _load_quote(pet):
+    """详细报价 + 因子分 + 最近的 DSA 结论（窗口上面那两行）。"""
+    win = _w[MINUTES]
+    code = win["code"]
+    proxy = pet.ext_cfg(NAME).get("proxy") or ""
+
+    def fetch():
+        q = market.quote_detail(proxy, code)
+        if market.is_index(code):                    # 指数没有因子分和 DSA 分析
+            return q
+        a = market.a_share(code) if not code.startswith("hk") else None
+        if a and not a.startswith("bj") and a[2:] in (factor.latest().get("scores") or {}):
+            q["factor"] = factor.describe(a[2:])
+        q["dsa"] = dsa.stock_views().get((code[2:] if a else code).lower())
+        return q
+
+    def done(res, exc):
+        if panel_alive(MINUTES) and _w[MINUTES]["code"] == code and exc is None:
+            _w[MINUTES]["quote"] = res
+            _render_view()
+    pet.run_bg(fetch, done)
+
+
+def _render_view():
+    if not panel_alive(MINUTES):
+        return
+    win = _w[MINUTES]
+    for key, lab in win["tabs"].items():
+        on = key == win["view"]
+        lab.configure(fg=TITLE_FG if on else LINK_FG, font=(FONT, 9, "bold") if on else (FONT, 9))
+    q = win.get("quote") or {}
+    if q.get("price") is not None:
+        pct = q.get("pct") or 0
+        win["title"].configure(text="%s  %s  %.2f  %s" % (win["name"], win["code"][2:], q["price"], fmt_pct(pct)),
+                               fg=UP_FG if pct > 0 else DOWN_FG if pct < 0 else MSG_FG)
+        bits = [("今开", q.get("open"), "%.2f"), ("最高", q.get("high"), "%.2f"), ("最低", q.get("low"), "%.2f"),
+                ("昨收", q.get("pre"), "%.2f")]
+        line = [" %s %s" % (k, f % v) for k, v, f in bits if v]
+        line.append(" 成交额 %s" % fmt_amount(q.get("amount"), SHORT))
+        if q.get("turnover") is not None:
+            line.append(" 换手 %.2f%%" % q["turnover"])
+        if q.get("ratio"):
+            line.append(" 量比 %.2f" % q["ratio"])
+        if q.get("pe"):
+            line.append(" 市盈率 %.1f" % q["pe"])
+        if q.get("pb"):
+            line.append(" 市净率 %.2f" % q["pb"])
+        if q.get("mcap"):
+            line.append(" 总市值 %s" % fmt_amount(q["mcap"], BIG))
+        win["detail"].configure(text=" ·".join(line).strip())
+        v = q.get("dsa")
+        extra = [q.get("factor") or ""]
+        if v:
+            extra.append("DSA %s：%s · %s" % (v["day"][5:], v["verdict"], v["decision"]))
+        win["extra"].configure(text="\n".join(t for t in extra if t))
+    else:
+        win["title"].configure(text=win["name"], fg=TITLE_FG)
+    if win["view"] == "min":
+        _render_minutes()
+    else:
+        _render_kline()
+
+
+def _chart_cross(mx):
+    if panel_alive(MINUTES):
+        (_minutes_cross if _w[MINUTES]["view"] == "min" else _kline_cross)(mx)
 
 
 def _minute_x(hm, sessions):
@@ -891,14 +1000,11 @@ def _span(a, b):
 
 
 def _render_minutes():
-    if not panel_alive(MINUTES):
-        return
     win = _w[MINUTES]
-    cv, d = win["cv"], win.get("data")
+    cv, d = win["cv"], win["cache"].get("min")
     cv.delete("all")
     win["points"] = []
     if not d or not d.get("mins"):
-        win["title"].configure(text=win["name"])
         win["info"].configure(text="出错了：%s" % win["err"] if win.get("err") else "拉取中…")
         return
     mins, pre = d["mins"], d.get("pre")
@@ -909,9 +1015,10 @@ def _render_minutes():
     color = UP_FG if pct > 0 else DOWN_FG if pct < 0 else MSG_FG
     day = d.get("day") or ""
     today = time.strftime("%Y%m%d")
-    win["title"].configure(text="%s  %s  %.2f  %s" % (win["name"], win["code"][2:], price, fmt_pct(pct)), fg=color)
+    if not (win.get("quote") or {}).get("price"):
+        win["title"].configure(text="%s  %s  %.2f  %s" % (win["name"], win["code"][2:], price, fmt_pct(pct)), fg=color)
     amount = sum(a for _, _, a in mins)
-    win["info"].configure(text="%s · 昨收 %.2f · 成交额 %s · %s%s" % (
+    win["info"].configure(text="分时 · %s · 昨收 %.2f · 成交额 %s · %s%s" % (
         "今天" if day == today else "%s-%s 收盘" % (day[4:6], day[6:8]) if len(day) == 8 else "",
         pre, fmt_amount(amount, SHORT), d.get("src", ""), " · 出错：%s" % win["err"] if win.get("err") else ""))
     # 纵轴：以昨收为中线上下对称，至少 ±0.5%
@@ -973,13 +1080,110 @@ def _minutes_cross(mx):
     if mx is None or not pts:
         return
     px, hm, p, avg, a = min(pts, key=lambda t: abs(t[0] - mx))
-    pre = (win.get("data") or {}).get("pre") or pts[0][2]
+    pre = (win["cache"].get("min") or {}).get("pre") or pts[0][2]
     cv.create_line(px, 8, px, CH_PRICE + 22 + CH_VOL, fill=DETAIL_FG, tags="cross")
     text = "%s:%s  %.2f  %s  均 %.2f  %s" % (hm[:2], hm[2:], p, fmt_pct((p / pre - 1) * 100), avg,
                                             fmt_amount(a, SHORT))
-    anchor = "nw" if px < CH_W / 2 else "ne"
-    cv.create_text(px + (6 if anchor == "nw" else -6), 10, text=text, fill=MSG_FG, font=(FONT, 8), anchor=anchor,
-                   tags="cross")
+    on_left = px > CH_W / 2                          # 说明贴在图的另一边，不挡住鼠标那根、也不出界
+    cv.create_text(CH_PAD + 4 if on_left else CH_W - CH_PAD - 4, 10, text=text, fill=MSG_FG, font=(FONT, 8),
+                   anchor="nw" if on_left else "ne", justify="left" if on_left else "right", tags="cross")
+
+
+def _ma(closes, n):
+    """简单均线，前 n-1 根是 None。"""
+    out, s = [], 0.0
+    for i, c in enumerate(closes):
+        s += c
+        if i >= n:
+            s -= closes[i - n]
+        out.append(s / n if i >= n - 1 else None)
+    return out
+
+
+def _render_kline():
+    """K 线：蜡烛（红涨绿跌，按收盘比开盘）、MA5/10/20/60、成交量；横轴首中尾的日期。"""
+    win = _w[MINUTES]
+    cv, view = win["cv"], win["view"]
+    bars = win["cache"].get(view)
+    cv.delete("all")
+    win["points"] = []
+    name = dict(VIEWS)[view]
+    if not bars:
+        win["info"].configure(text="出错了：%s" % win["err"] if win.get("err") else "%s 拉取中…" % name)
+        return
+    closes = [b[2] for b in bars]
+    mas = {n: _ma(closes, n) for n, _ in MA_LINES}
+    show = K_BARS[view][1]
+    start = max(len(bars) - show, 0)
+    seg = bars[start:]
+    hi, lo = max(b[3] for b in seg), min(b[4] for b in seg)
+    first = bars[start - 1][2] if start else seg[0][1]
+    chg = (seg[-1][2] / first - 1) * 100
+    win["info"].configure(text="%s · %s~%s 共 %d 根 · 区间 %s · 最高 %.2f · 最低 %.2f%s" % (
+        name, _kday(seg[0][0]), _kday(seg[-1][0]), len(seg), fmt_pct(chg), hi, lo,
+        " · 出错：%s" % win["err"] if win.get("err") else ""))
+    pad = (hi - lo) * 0.06 or hi * 0.01
+    hi, lo = hi + pad, lo - pad
+    top, bottom = 8, CH_PRICE
+    left, right = CH_PAD, CH_W - CH_PAD
+    step = (right - left) / show
+    bw = max(step * 0.7, 1)
+    y = lambda p: top + (hi - p) / (hi - lo) * (bottom - top)       # noqa: E731
+    x = lambda i: left + (i + 0.5) * step                            # noqa: E731
+    cv.create_rectangle(left, top, right, bottom, outline=FAINT_FG)
+    for p, anchor in ((hi, "n"), ((hi + lo) / 2, None), (lo, "s")):
+        cv.create_text(left - 4, y(p), text="%.2f" % p, fill=DETAIL_FG, font=(FONT, 7), anchor="e")
+    vtop, vbottom = bottom + 22, bottom + 22 + CH_VOL
+    vols = [b[5] or 0 for b in seg]
+    vmax = max(vols) or 1
+    for i, b in enumerate(seg):
+        _, o, c, h, low, v = b
+        color = UP_FG if c >= o else DOWN_FG
+        xx = x(i)
+        cv.create_line(xx, y(h), xx, y(low), fill=color)
+        y1, y2 = sorted((y(o), y(c)))
+        cv.create_rectangle(xx - bw / 2, y1, xx + bw / 2, max(y2, y1 + 1), outline=color, fill=color)
+        hgt = (vbottom - vtop) * (v or 0) / vmax
+        cv.create_rectangle(xx - bw / 2, vbottom - hgt, xx + bw / 2, vbottom, outline="", fill=color)
+        prev = bars[start + i - 1][2] if start + i else o
+        win["points"].append((xx, b, prev, {n: mas[n][start + i] for n, _ in MA_LINES}))
+    for n, color in MA_LINES:
+        pts = []
+        for i in range(len(seg)):
+            m = mas[n][start + i]
+            if m is not None:
+                pts += [x(i), y(min(max(m, lo), hi))]
+        if len(pts) >= 4:
+            cv.create_line(*pts, fill=color, width=1)
+    legend = "  ".join("MA%d %.2f" % (n, mas[n][-1]) for n, _ in MA_LINES if mas[n][-1] is not None)
+    cv.create_text(left + 4, top + 2, text=legend, fill=DETAIL_FG, font=(FONT, 7), anchor="nw", tags="legend")
+    for i, anchor in ((0, "w"), (len(seg) // 2, "center"), (len(seg) - 1, "e")):
+        cv.create_text(x(i), bottom + 10, text=_kday(seg[i][0]), fill=DETAIL_FG, font=(FONT, 7), anchor=anchor)
+
+
+def _kday(key):
+    return "%s-%s-%s" % (key[:4], key[4:6], key[6:8]) if len(key) >= 8 else key
+
+
+def _kline_cross(mx):
+    """十字线：鼠标所在那一根的日期、开高低收、涨跌幅、振幅、均线。"""
+    win = _w[MINUTES]
+    cv = win["cv"]
+    cv.delete("cross")
+    pts = win.get("points") or []
+    if mx is None or not pts:
+        cv.itemconfigure("legend", state="normal")
+        return
+    px, b, prev, mas = min(pts, key=lambda t: abs(t[0] - mx))
+    key, o, c, h, low, _ = b
+    cv.itemconfigure("legend", state="hidden")
+    cv.create_line(px, 8, px, CH_PRICE + 22 + CH_VOL, fill=DETAIL_FG, tags="cross")
+    text = "%s  开 %.2f 高 %.2f 低 %.2f 收 %.2f  %s  振幅 %.1f%%\n%s" % (
+        _kday(key), o, h, low, c, fmt_pct((c / prev - 1) * 100) if prev else "", (h - low) / prev * 100 if prev else 0,
+        "  ".join("MA%d %.2f" % (n, m) for n, m in mas.items() if m is not None))
+    on_left = px > CH_W / 2
+    cv.create_text(CH_PAD + 4 if on_left else CH_W - CH_PAD - 4, 10, text=text, fill=MSG_FG, font=(FONT, 8),
+                   anchor="nw" if on_left else "ne", justify="left" if on_left else "right", tags="cross")
 
 
 # ---------------------------------------------------------------------- 资讯

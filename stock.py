@@ -410,13 +410,56 @@ def _chat_minutes(pet, text):
                 fmt_amount(amt, SHORT), "、".join("%s %.2f" % (m[0], m[1]) for m in marks)))
 
 
-def _chat_open_minutes(pet, text):
-    code, name = _resolve(pet, text)
+PERIOD_WORDS = (("月", "month"), ("周", "week"), ("日", "day"), ("分时", "min"))
+
+
+def _period_of(text, default):
+    """「瑞芯微 周K」-> ("瑞芯微", "week")。"""
+    for word, key in PERIOD_WORDS:
+        for w in (word + "K", word + "k", word + "线", word):
+            if text.strip().endswith(w):
+                return text.strip()[:-len(w)].strip(), key
+    return text.strip(), default
+
+
+def _chat_kline(pet, text):
+    """后台线程：日 / 周 / 月 K 的摘要（均线位置、近期涨跌、区间高低）。"""
+    q, period = _period_of(text, "day")
+    period = "day" if period == "min" else period
+    code, name = _resolve(pet, q)
     qc = market.quote_code(code or "")
     if not qc:
-        return "没找到「%s」，或者不是 A 股 / 港股" % text
-    views.open_minutes(pet, qc, name)
-    return "打开了 %s 的分时窗口" % name
+        return "没找到「%s」，或者不是 A 股 / 港股" % q
+    bars = market.kline(_proxy(pet), qc, period, 120)
+    closes = [b[2] for b in bars]
+    unit = {"day": "日", "week": "周", "month": "月"}[period]
+    out = ["%s(%s) %sK，最新 %s 收 %.2f" % (name, code, unit, bars[-1][0], closes[-1])]
+    mas = ["MA%d %.2f（%s）" % (n, sum(closes[-n:]) / n, "价在上" if closes[-1] >= sum(closes[-n:]) / n else "价在下")
+           for n in (5, 10, 20, 60) if len(closes) >= n]
+    out.append("均线：" + "，".join(mas))
+    out.append("涨跌：" + "，".join("近 %d %s %+.1f%%" % (n, unit, (closes[-1] / closes[-n - 1] - 1) * 100)
+                                    for n in (5, 20, 60) if len(closes) > n))
+    for n in (20, 60):
+        if len(bars) >= n:
+            seg = bars[-n:]
+            hi, lo = max(seg, key=lambda b: b[3]), min(seg, key=lambda b: b[4])
+            out.append("近 %d %s最高 %.2f（%s）、最低 %.2f（%s）" % (n, unit, hi[3], hi[0], lo[4], lo[0]))
+    vols = [b[5] for b in bars[-6:] if b[5]]
+    if len(vols) == 6:
+        live = bars[-1][0] == time.strftime("%Y%m%d") and (period != "day" or time.strftime("%H%M") < "1500")
+        out.append("最新一根量是前 5 根平均的 %.1f 倍%s" % (vols[-1] / (sum(vols[:5]) / 5),
+                                                    "（这一根还没走完，量偏小）" if live else ""))
+    return "\n".join(out)
+
+
+def _chat_open_minutes(pet, text):
+    q, view = _period_of(text, "min")
+    code, name = _resolve(pet, q)
+    qc = market.quote_code(code or "")
+    if not qc:
+        return "没找到「%s」，或者不是 A 股 / 港股" % q
+    views.open_minutes(pet, qc, name, view)
+    return "打开了 %s 的行情窗口（%s）" % (name, dict(views.VIEWS)[view])
 
 
 def _chat_market(pet):
@@ -488,7 +531,7 @@ def chat_help(pet):
         "- 股票（右键「股票」）：报告 = DSA 写的个股分析（每个交易日 15:40 自动跑到期的自选，「自选」窗口里点「分析」手动跑）；"
         "自选 = 搜股票、加减自选、拖到 每日 / 每周 / 每月 分级；财报 = 业绩预告和财报亮点；"
         "盘面 = 指数、外盘、自选涨跌、量能、板块（涨幅 / 资金切换）、全市涨跌、严重异动、最近异动、本周大事，"
-        "带下划线的名称点一下看分时；资讯 = 7×24 快讯；日历 = 本周国内外重磅会议和数据；选股 = 因子打分和技术形态筛选；盯盘 = 开关盘中提醒。\n"
+        "带下划线的名称点一下打开行情窗口（分时 / 日K / 周K / 月K，详细报价、因子分、DSA 结论）；资讯 = 7×24 快讯；日历 = 本周国内外重磅会议和数据；选股 = 因子打分和技术形态筛选；盯盘 = 开关盘中提醒。\n"
         "- 盯盘提醒：指数跨过整数关口、5 分钟急涨急跌、板块异动、自选急涨急跌和放量、国家队 ETF 放量、严重异常波动预警、"
         "做 T 提示（9:45~14:55，自选离分时均价线远了（阈值按最近 10 天振幅定）又开始掉头，还要同时满足：大盘没有同向走"
         "（偏离是个股自己的）、到了关键位（昨天高低点、20 日高低点、20 日线）或分时 MACD 背离、高抛在 5 日线上方 / 低吸在下方、"
@@ -508,8 +551,10 @@ def chat_actions(pet):
          "desc": "查一只股票（代码或名称）：现价涨跌、因子分、最近的 DSA 结论和建议。用户问某只能不能买时先查它"},
         {"tag": "分时", "bg": True, "run": lambda t: _chat_minutes(pet, t),
          "desc": "一只股票最近一个交易日的分时摘要（开盘、高低点和时间、分时均价、半点价格），看日内走势用"},
-        {"tag": "看分时", "run": lambda t: _chat_open_minutes(pet, t),
-         "desc": "给用户打开一只股票的分时图窗口"},
+        {"tag": "K线", "bg": True, "run": lambda t: _chat_kline(pet, t),
+         "desc": "一只股票的日 / 周 / 月 K 摘要：均线位置、近 5/20/60 根涨跌、区间高低点、量能（写「名称 周K」，默认日 K）"},
+        {"tag": "看行情", "run": lambda t: _chat_open_minutes(pet, t),
+         "desc": "给用户打开一只股票的行情窗口（写「名称 日K / 周K / 月K」直接切到那页，默认分时）"},
         {"tag": "大盘", "bg": True, "run": lambda t: _chat_market(pet),
          "desc": "现在的大盘：指数、外盘、成交额、涨跌家数、领涨领跌板块（参数随便写）"},
         {"tag": "资讯", "bg": True, "run": lambda t: _chat_news(pet, t),

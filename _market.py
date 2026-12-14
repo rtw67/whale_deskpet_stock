@@ -606,10 +606,25 @@ def _bars(proxy, code, period="day", n=70):
 
 
 def day_ohlc(proxy, code, n=90):
-    """日 K 带开盘价 -> [(YYYYMMDD, 开, 收, 高, 低, 成交量)]，新的在后（盘中最后一根是今天正在走的）。因子打分用。
-    东财 -> 同花顺 -> 腾讯（两个域名）-> 新浪（不复权，窗口里有除权会有一个跳空，只作最后的备用）。"""
+    """日 K 带开盘价 -> [(YYYYMMDD, 开, 收, 高, 低, 成交量)]，新的在后（盘中最后一根是今天正在走的）。因子打分用：
+    要拉够 n 的八成才算数。"""
+    return kline(proxy, code, "day", n, min_bars=int(n * 0.8))
+
+
+QQ_PERIOD = {"day": "day", "week": "week", "month": "month"}
+SINA_SCALE = {"day": 240, "week": 1200, "month": 7200}
+KLT = {"day": 101, "week": 102, "month": 103}
+
+
+def kline(proxy, code, period="day", n=120, min_bars=2):
+    """日 / 周 / 月 K 带开盘价 -> [(YYYYMMDD, 开, 收, 高, 低, 成交量)]，新的在后，前复权。A 股 sh603893、港股 hk00883。
+    东财 -> 同花顺（只有 A 股日 K）-> 腾讯（两个域名）-> 新浪（只有 A 股，不复权，只作最后的备用）。
+    腾讯的前复权是「减分红」算的，高分红股的老 K 线会算出负数；碰到就改拿后复权，按最新一根收盘价整体换算回前复权。"""
+    hk = code.startswith("hk")
+
     def em():
-        q = urllib.parse.urlencode({"secid": _secid(code), "klt": 101, "fqt": 1, "lmt": n, "end": "20500101",
+        secid = HK_INDEX_SECID.get(code) or ("116." + code[2:] if hk else _secid(code))
+        q = urllib.parse.urlencode({"secid": secid, "klt": KLT[period], "fqt": 1, "lmt": n, "end": "20500101",
                                     "fields1": "f1,f2,f3", "fields2": "f51,f52,f53,f54,f55,f56"})
         d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/kline/get?" + q,
                                           proxy, retry=False))
@@ -618,6 +633,8 @@ def day_ohlc(proxy, code, n=90):
                 for f in (r.split(",") for r in rows) if len(f) >= 6]
 
     def ths():
+        if hk or period != "day":
+            raise OSError("同花顺这个接口只有 A 股日线")
         d = _ths("line/%s/01/last.js" % _ths_code(code), proxy)
         bars = [(_bar_key(f[0]), float(f[1]), float(f[4]), float(f[2]), float(f[3]), _num(f[5]))
                 for f in (p.split(",") for p in (d.get("data") or "").split(";")) if len(f) >= 6]
@@ -630,16 +647,29 @@ def day_ohlc(proxy, code, n=90):
         return bars[-n:]
 
     def qq(host):
-        def get():
-            d = net.get_json("https://%s/appstock/app/fqkline/get?param=%s,day,,,%d,qfq" % (host, code, n), proxy)
+        kind = QQ_PERIOD[period]
+
+        def rows_of(fq):
+            d = net.get_json("https://%s/appstock/app/fqkline/get?param=%s,%s,,,%d,%s" % (host, code, kind, n, fq),
+                             proxy)
             data = (d.get("data") or {}).get(code) or {}
-            rows = data.get("qfqday") or data.get("day") or []
             return [(_bar_key(b[0]), float(b[1]), float(b[2]), float(b[3]), float(b[4]), _num(b[5]))
-                    for b in rows if len(b) >= 6]
+                    for b in (data.get(fq + kind) or data.get(kind) or []) if len(b) >= 6]
+
+        def get():
+            bars = rows_of("qfq")
+            if bars and min(b[4] for b in bars) <= 0:            # 前复权算出负数：后复权 × 常数
+                h = rows_of("hfq")
+                if h and h[-1][2]:
+                    k = bars[-1][2] / h[-1][2]
+                    bars = [(b[0], b[1] * k, b[2] * k, b[3] * k, b[4] * k, b[5]) for b in h]
+            return bars
         return get
 
     def sina():
-        q = urllib.parse.urlencode({"symbol": code, "scale": 240, "ma": "no", "datalen": n})
+        if hk:
+            raise OSError("新浪这个接口没有港股")
+        q = urllib.parse.urlencode({"symbol": code, "scale": SINA_SCALE[period], "ma": "no", "datalen": n})
         rows = net.get_json("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?" + q,
                             proxy)
         return [(_bar_key(r["day"]), float(r["open"]), float(r["close"]), float(r["high"]), float(r["low"]),
@@ -650,9 +680,38 @@ def day_ohlc(proxy, code, n=90):
             bars = get()
         except (net.ERRORS + (ValueError, KeyError, IndexError)):
             continue
-        if len(bars) >= n * 0.8 and all(b[1] > 0 and b[2] > 0 for b in bars):
+        if len(bars) >= max(min_bars, 1) and all(b[1] > 0 and b[2] > 0 for b in bars):
             return bars
-    raise OSError("%s 的日 K 拉不到" % code)
+    raise OSError("%s 的%s拉不到" % (code, {"day": "日 K", "week": "周 K", "month": "月 K"}[period]))
+
+
+def quote_detail(proxy, code):
+    """一只股票的详细报价 -> {name, price, pct, pre, open, high, low, amount（元）, turnover（%）, ratio（量比）,
+    pe（市盈率，东财动态 / 腾讯 TTM）, pb, mcap（总市值，元；港股是港元）, src}。拿不到的字段是 None。东财 -> 腾讯。"""
+    hk = code.startswith("hk")
+    try:
+        secid = HK_INDEX_SECID.get(code) or ("116." + code[2:] if hk else _secid(code))
+        q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "secid": secid,
+                                    "fields": "f43,f44,f45,f46,f48,f50,f58,f60,f116,f162,f167,f168,f170"})
+        d = _em.call(lambda: net.get_json("https://push2.eastmoney.com/api/qt/stock/get?" + q, proxy,
+                                          timeout=8, retry=False))
+        r = (d or {}).get("data") or {}
+        if isinstance(r.get("f43"), (int, float)):
+            return {"name": r.get("f58"), "price": r["f43"], "pct": _num(r.get("f170")), "pre": _num(r.get("f60")),
+                    "open": _num(r.get("f46")), "high": _num(r.get("f44")), "low": _num(r.get("f45")),
+                    "amount": _num(r.get("f48")), "turnover": _num(r.get("f168")), "ratio": _num(r.get("f50")),
+                    "pe": _num(r.get("f162")), "pb": _num(r.get("f167")), "mcap": _num(r.get("f116")), "src": "东财"}
+    except net.ERRORS:
+        pass
+    raw = net.get_bytes("https://qt.gtimg.cn/q=" + ("r_" + code if hk else code), proxy)
+    f = raw.decode("gb18030", "replace").split('"')[1].split("~") if '"' in raw.decode("gb18030", "replace") else []
+    if len(f) < 50:
+        raise OSError("%s 的报价拉不到" % code)
+    # A 股：38 换手、39 市盈率(TTM)、45 总市值(亿)、46 市净率、49 量比；港股：39 市盈率、45 总市值(亿港元)、58 市净率、59 换手
+    return {"name": f[1], "price": _num(f[3]), "pct": _num(f[32]), "pre": _num(f[4]), "open": _num(f[5]),
+            "high": _num(f[33]), "low": _num(f[34]), "amount": (_num(f[37]) or 0) * (1 if hk else 1e4),
+            "turnover": _num(f[59] if hk else f[38]), "ratio": None if hk else _num(f[49]), "pe": _num(f[39]),
+            "pb": _num(f[58] if hk else f[46]), "mcap": (_num(f[45]) or 0) * 1e8 or None, "src": "腾讯"}
 
 
 # ---------------------------------------------------------------------- K 线最后一根
@@ -1096,6 +1155,11 @@ SESSIONS_HK = (("0930", "1200"), ("1300", "1600"))
 
 # 港股指数的东财 secid（hkHSI -> 100.HSI），从 GLOBAL 里新浪代码是 rt_hk 的那几个来
 HK_INDEX_SECID = {"hk" + sina[5:]: s for _, s, sina in GLOBAL if sina.startswith("rt_hk")}
+
+
+def is_index(code):
+    """sh000001 / hkHSI 这种指数代码（上证和平安银行都是 000001，按六位查个股数据前要先排除）。"""
+    return code in HK_INDEX_SECID or code in {_secid_code(s) for s in INDEXES}
 
 
 def minutes_code(code="", name=""):
