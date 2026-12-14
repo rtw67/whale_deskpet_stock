@@ -35,6 +35,11 @@ THS_PAUSE = 300                                   # 同花顺断了以后多久�
 VOL_CODES = ("sh000001", "sz399001")              # 两市成交额 = 上证 + 深证成指（深市全部）
 THS_IDX = {"sh000001": "zs_1A0001", "sz399001": "zs_399001", "sz399006": "zs_399006",
            "sh000688": "zs_1B0688", "sh000300": "zs_1B0300"}
+
+
+def _ths_ok(code):
+    """同花顺能不能查这个代码：指数（sh000xxx / sz399xxx）只认 THS_IDX 里有的，其他的会被当成同号的个股。"""
+    return code in THS_IDX or not (code.startswith("sh000") or code.startswith("sz399"))
 THS_REF = {"Referer": "https://stockpage.10jqka.com.cn/"}
 SINA_REF = {"Referer": "https://finance.sina.com.cn"}
 # 国家队（中央汇金，2025 年报前十大持有人）持有的宽基 ETF。config 的 watch_etfs 可改：{"sh510300": "显示名", ...}
@@ -583,8 +588,8 @@ def _bars(proxy, code, period="day", n=70):
                 for f in (r.split(",") for r in rows) if len(f) >= 4]
 
     def ths():
-        if period != "day":
-            raise OSError("同花顺这个接口只有日线")
+        if period != "day" or not _ths_ok(code):
+            raise OSError("同花顺这个接口只有日线，也不认这个指数")
         d = _ths("line/%s/01/last.js" % _ths_code(code), proxy)
         bars = [(_bar_key(f[0]), float(f[4]), float(f[2]), float(f[3]), _num(f[5]) if len(f) > 5 else None)
                 for f in (p.split(",") for p in (d.get("data") or "").split(";")) if len(f) >= 5]
@@ -655,8 +660,8 @@ def kline(proxy, code, period="day", n=120, min_bars=2):
                 for f in (r.split(",") for r in rows) if len(f) >= 6]
 
     def ths():
-        if hk or period != "day":
-            raise OSError("同花顺这个接口只有 A 股日线")
+        if hk or period != "day" or not _ths_ok(code):
+            raise OSError("同花顺这个接口只有 A 股日线，也不认这个指数")
         d = _ths("line/%s/01/last.js" % _ths_code(code), proxy)
         bars = [(_bar_key(f[0]), float(f[1]), float(f[4]), float(f[2]), float(f[3]), _num(f[5]))
                 for f in (p.split(",") for p in (d.get("data") or "").split(";")) if len(f) >= 6]
@@ -773,60 +778,79 @@ def _update_live_bar(bars, period, today, price, high, low):
     return bars + [(today, price, price, price, None)]
 
 
+# 算偏离值的基准指数（交易所规则里的「对应分类指数」）：沪市主板上证 A 股指数、深市主板深证 A 股指数、
+# 创业板创业板综合指数、科创板科创 50。注意不是上证指数 / 深证成指 / 创业板指。
+BENCHES = ("sh000002", "sz399107", "sz399102", "sh000688")
+
+
 def _benchmark(code):
-    """这只票对应的基准指数：沪市主板看上证、科创板看科创50、深市主板看深成、创业板看创业板指。"""
+    """这只票对应的基准指数（见 BENCHES）。"""
     c = code[2:]
-    if c.startswith("688"):
+    if c.startswith(("688", "689")):
         return "sh000688"
-    if c.startswith(("300", "301")):
-        return "sz399006"
+    if c.startswith(("300", "301", "302")):
+        return "sz399102"
     if code.startswith("sh"):
-        return "sh000001"
-    return "sz399001"
+        return "sh000002"
+    return "sz399107"
 
 
-# 交易所「严重异常波动」（只看上涨）：
+# 交易所「严重异常波动」（只看上涨；沪深交易规则 2023 修订版、创业板交易特别规定）：
 #   10 个交易日内收盘价涨跌幅偏离值累计 +100%；30 个交易日内 +200%；
-#   10 个交易日内 3 次同向（上涨）异常波动。异常波动 = 连续 3 个交易日偏离值累计 +20%
-#   （创业板、科创板 +30%），触发后从下一个交易日重新数。
+#   10 个交易日内多次同向（上涨）异常波动：主板 4 次，创业板、科创板 3 次。
+#   异常波动 = 连续 3 个交易日偏离值累计 +20%（创业板、科创板 +30%，ST 主板 +12%），触发后从下一个交易日重新数。
+#   累计偏离值 = 区间涨幅 - 基准指数区间涨幅（不是每天的偏离值相加），基准指数见 BENCHES。
 EXTREMES = ((10, 100.0, "10 日"), (30, 200.0, "30 日"))
 
 
-def _dev_series(stock_bars, bench_bars, days=31):
-    """最近 days 个交易日每天的偏离值 [(日期, 个股涨跌幅 - 基准指数涨跌幅)]，旧的在前。
+def _aligned(stock_bars, bench_bars, days=31):
+    """个股和基准指数都有的最近 days + 1 个交易日的收盘 [(日期, 个股收盘, 指数收盘)]，旧的在前（第一天是前收）。
     bars 是 _bars() 的 [(键, 收盘, 最高, 最低, 成交量)]。"""
     smap = {b[0]: b[1] for b in stock_bars}
     bmap = {b[0]: b[1] for b in bench_bars}
-    dates = sorted(set(smap) & set(bmap))[-(days + 1):]
-    return [(b, (smap[b] / smap[a] - 1) * 100 - (bmap[b] / bmap[a] - 1) * 100)
-            for a, b in zip(dates, dates[1:])]
+    return [(d, smap[d], bmap[d]) for d in sorted(set(smap) & set(bmap))[-(days + 1):]]
 
 
-def _cum_dev(stock_bars, bench_bars, days):
+def _span_dev(rows, i, j):
+    """rows[i] 收盘（前收）到 rows[j] 收盘这段的累计偏离值（%）。交易所口径（深交所交易规则 2023）：
+    （个股期末收盘 / 期初前收盘 - 1）-（指数期末收盘 / 期初前收盘 - 1），是区间涨幅相减，不是每天的偏离值相加。"""
+    return ((rows[j][1] / rows[i][1] - 1) - (rows[j][2] / rows[i][2] - 1)) * 100
+
+
+def _cum_dev(rows, days):
     """最近 days 个交易日的累计偏离值。数据不够 days 天返回 None。"""
-    ser = _dev_series(stock_bars, bench_bars, days)
-    return sum(d for _, d in ser) if len(ser) >= days else None
+    return _span_dev(rows, -days - 1, -1) if len(rows) > days else None
 
 
-def _abnormal_threshold(code):
-    """一次（上涨）异常波动的 3 日累计偏离标准：创业板、科创板 30%，其余 20%。"""
-    return 30.0 if code[2:].startswith(("300", "301", "688")) else 20.0
+def _abnormal_threshold(code, name=""):
+    """一次（上涨）异常波动的 3 日累计偏离标准：创业板、科创板 30%，ST 主板 12%，其余 20%。"""
+    if code[2:].startswith(("300", "301", "302", "688", "689")):
+        return 30.0
+    return 12.0 if "ST" in (name or "").upper() else 20.0
 
 
-def _abnormal_count(series, th, days=10):
-    """最近 days 个交易日里触发了几次上涨异常波动，和现在这个 3 日窗口已经攒了多少。
+def _abnormal_times(code):
+    """10 个交易日内几次同向异常波动算严重异常波动：主板 4 次，创业板、科创板 3 次。"""
+    return 3 if code[2:].startswith(("300", "301", "302", "688", "689")) else 4
 
-    按交易所的数法：连续 3 个交易日偏离值累计达到 th 就算一次，触发后从下一个交易日重新数。
-    返回 (触发日期列表（在最近 days 天里的）, 当前窗口 [偏离值...]（最多 2 天，第 3 天就是明天/今天）)。
+
+def _abnormal_count(rows, th, days=10):
+    """最近 days 个交易日里触发了几次上涨异常波动，和现在攒着的窗口（最近至多 2 天）已经偏离了多少。
+
+    按交易所的数法：连续 3 个交易日累计偏离达到 th 就算一次，触发后从下一个交易日重新数。
+    rows 见 _aligned。返回 (触发日期列表（在最近 days 天里的）, 当前窗口的累计偏离值)。
     """
-    trig, win = [], []
-    for day, d in series:
-        win = (win + [d])[-3:]
-        if len(win) == 3 and sum(win) >= th:
-            trig.append(day)
-            win = []
-    recent = [d for d, _ in series[-days:]]
-    return [t for t in trig if t in recent], win[-2:]
+    trig, start = [], 0                               # start：现在这轮从哪天的收盘（前收）开始数
+    for k in range(1, len(rows)):
+        if k - start >= 3:
+            start = k - 3
+        if k - start == 3 and _span_dev(rows, start, k) >= th:
+            trig.append(rows[k][0])
+            start = k
+    recent = [d for d, _, _ in rows[-days:]]
+    first = max(start, len(rows) - 3)                 # 窗口最多 2 天：明天再走一天就满 3 天
+    win = _span_dev(rows, first, len(rows) - 1) if first < len(rows) - 1 else 0.0
+    return [t for t in trig if t in recent], win
 
 
 def _hist_daily(proxy, code, n):
@@ -925,12 +949,12 @@ def _today_price(bars, px, pct):
 
 
 def fetch_market_extremes(proxy, margin=None, prefilter=60.0, cap=150):
-    """全市场里「今天可能触发严重异常波动（上涨）」的标的，以及已经卡在第三次异常波动门口的。
+    """全市场里「今天可能触发严重异常波动（上涨）」的标的，以及已经卡在最后一次异常波动门口的。
 
     三条（交易所口径，只看上涨）：
         10 个交易日偏离值累计 +100%、30 个交易日 +200%：差的幅度在 margin 以内算「今天可能触发」，
             margin 默认用这只票的单日涨停幅度（今天理论上能涨到的极限）
-        10 个交易日内 3 次上涨异常波动：已经有 2 次的就列出来（它会卡着不敢再触发），
+        10 个交易日内多次上涨异常波动（主板 4 次、创业板科创板 3 次）：只差一次的就列出来（它会卡着不敢再触发），
             附带「当前窗口还差多少」
     候选：候选池（见 _extreme_pool）+ 今天涨幅最大的一批，最多 cap 只，逐只拉日 K 精算。
     返回 [{code, name, today, dev10, dev30, abnormal, rules, over}]，按离触发最近的排。港股、北交所不算。
@@ -945,19 +969,18 @@ def fetch_market_extremes(proxy, margin=None, prefilter=60.0, cap=150):
     try:
         abnormal = fetch_abnormal_triggers(proxy)
     except net.ERRORS:
-        abnormal = None                                   # 龙虎榜拿不到：3 次异动这条自己推算
+        abnormal = None                                   # 龙虎榜拿不到：多次异动这条自己推算
     pool = _extreme_pool(rows, prefilter, today, abnormal)
     movers = sorted((c for c in snap if snap[c][1] is not None), key=lambda c: -snap[c][1])[:40]
     cand = list(dict.fromkeys(list(pool) + movers))
     cand = [c for c in cand if c in snap][:cap]
     bench_q = {}
     try:
-        bench_q = {c: d["price"] for c, d in qq_quotes(
-            proxy, ["sh000001", "sz399001", "sz399006", "sh000688"]).items()}
+        bench_q = {c: d["price"] for c, d in qq_quotes(proxy, list(BENCHES)).items()}
     except net.ERRORS:
         pass
     bench = {}
-    for b in ("sh000001", "sz399001", "sz399006", "sh000688"):
+    for b in BENCHES:
         try:
             bench[b] = _with_today(_hist_daily(proxy, b, 45), bench_q.get(b))
         except net.ERRORS:
@@ -974,30 +997,31 @@ def fetch_market_extremes(proxy, margin=None, prefilter=60.0, cap=150):
         except net.ERRORS:
             return None
         bars = _with_today(bars, _today_price(bars, px, pct))
-        series = _dev_series(bars, bench[b], 31)
+        rows = _aligned(bars, bench[b], 31)
         lim = _stock_limit(code, name)
         room = lim if margin is None else float(margin)
         rules = []
         for days, up, label in EXTREMES:
-            dv = sum(d for _, d in series[-days:]) if len(series) >= days else None
+            dv = _cum_dev(rows, days)
             if dv is not None and dv >= up - room:
                 rules.append({"rule": "dev", "label": label, "dev": dv, "threshold": up, "need": up - dv})
-        th = _abnormal_threshold(code)
+        th, times = _abnormal_threshold(code, name), _abnormal_times(code)
         if abnormal is not None:                          # 官方口径：龙虎榜里最近 10 个交易日的上涨异常波动
-            recent = [d for d, _ in series[-10:]]
+            recent = [d for d, _, _ in rows[-10:]]
             trig = [d for d in (abnormal.get(code6) or {}).get("dates", []) if d in recent]
-            win = [v for d, v in series if trig and d > trig[-1]][-2:]
+            after = [i for i, r in enumerate(rows) if trig and r[0] == trig[-1]]
+            first = max(after[0] if after else 0, len(rows) - 3)
+            win = _span_dev(rows, first, len(rows) - 1) if first < len(rows) - 1 else 0.0
         else:
-            trig, win = _abnormal_count(series, th)
-        if len(trig) >= 2:
-            need = 0.0 if len(trig) >= 3 else th - sum(win)
-            rules.append({"rule": "triple", "label": "10 日 3 次异动", "dev": float(len(trig)),
-                          "threshold": 3.0, "need": need, "dates": trig, "window": sum(win), "th": th})
+            trig, win = _abnormal_count(rows, th)
+        if len(trig) >= times - 1:
+            need = 0.0 if len(trig) >= times else th - win
+            rules.append({"rule": "triple", "label": "10 日 %d 次异动" % times, "dev": float(len(trig)),
+                          "threshold": float(times), "need": need, "dates": trig, "window": win, "th": th})
         if not rules:
             return None
         rules.sort(key=lambda r: r["need"])
-        dv10 = sum(d for _, d in series[-10:]) if len(series) >= 10 else None
-        dv30 = sum(d for _, d in series[-30:]) if len(series) >= 30 else None
+        dv10, dv30 = _cum_dev(rows, 10), _cum_dev(rows, 30)
         return {"code": code, "name": name or code[2:], "today": pct, "dev10": dv10, "dev30": dv30,
                 "abnormal": trig, "limit": lim, "rules": rules, "over": rules[0]["need"] <= 0}
 
