@@ -56,7 +56,8 @@ desktop-pet 的 config.json 里：
     watch_sector_min_amount 5000000000 板块全天成交额不到这么多（元，默认 50 亿）的不报、盘面也不列，
                                    免得全是细分小行业（新浪数据没有成交额时不筛）
     watch_max_alerts     2         板块每轮最多报几个
-    watch_market_seconds 300       全市场涨跌统计（家数、区间分布、涨停跌停）多久刷新一次，只在盘面看、不提醒
+    watch_market_seconds 300       全市场涨跌统计（家数、区间分布、涨停跌停）多久刷新一次，只在盘面看、不提醒；
+                                   盘面开着（最近 10 分钟开过）才拉
                                    （和严重异动预警共用一份全市场快照，快照留 330 秒，见 _market.MARKET_TTL）
     盘面布局在窗口里点「布局」调（↑↓ 挪、⇄ 换栏、× 隐藏），存在 data/stock_board_layout.json
 
@@ -70,7 +71,8 @@ desktop-pet 的 config.json 里：
         10 日偏离累计 +100%、30 日 +200%、10 日内多次上涨异常波动（主板 4 次、创业板科创板 3 次；
         3 日偏离 +20%，创业板科创板 +30%）。偏离值 = 区间涨幅 - 基准指数区间涨幅，基准是上证 A 指 / 深证 A 指 /
         创业板综指 / 科创 50（交易所规则原文的口径）
-    watch_extremes       true      要不要盯
+    watch_extremes       true      要不要盯（默认用东财 App「严重异动预测」算好的列表，一个请求）
+    watch_extreme_calc   false     true = 不用东财的，自己算（全市场快照 + 候选逐只拉日 K，请求多；下面几项只对它有用）
     watch_extreme_margin （涨停幅度） 离 10 / 30 日标准还差几个百分点算「今天可能触发」；默认用这只票的单日涨停幅度
     watch_extreme_prefilter 60     候选池：60 日涨幅到这么多的票进池（东财有这一列时）；当天涨 7% 以上的也进池，
                                    池子存在 data/stock_extreme_pool.json，留 45 天，东财断了也不会漏

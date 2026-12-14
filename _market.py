@@ -948,6 +948,66 @@ def _today_price(bars, px, pct):
     return None
 
 
+# 东财「严重异动预测」（App 里的异动追踪中心）：东财按交易所规则算好的，盘中实时，一个请求拿全市场。
+# 规则码 e -> (说明, 类型)。只要上涨的；加严档（40/60）是科创板 *ST 之类。
+EM_ANOMALY = {1: ("10 日 4 次异动", "times"), 2: ("10 日 3 次异动", "times"), 3: ("10 日 3 次异动", "times"),
+              4: ("10 日", "dev"), 40: ("10 日", "dev"), 6: ("30 日", "dev"), 60: ("30 日", "dev")}
+EM_H5 = {"Referer": "https://vipmoney.eastmoney.com/",
+         "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"}
+EM_DC = {"Referer": "https://data.eastmoney.com/"}
+
+
+def fetch_anomalies(proxy):
+    """全市场接近 / 已经触发严重异常波动（只看上涨）的票，格式同 fetch_market_extremes。
+    东财盘中实时的预测列表（一个请求）-> 东财数据中心的盘后日报（前一个交易日算的「次日还差多少」）。
+    北交所不算。"""
+    try:
+        d = json.loads(net.get_bytes(
+            "https://dycalchis.eastmoney.com/price-anomaly/list?team=h5&product=EastMoney&client=WAP&version=9001"
+            "&name=WAP&user=123&pageSize=500&pageNo=1", proxy, headers=EM_H5))
+        if d.get("result") != 0:
+            raise OSError(d.get("msg") or "东财异动预测没返回")
+        rows = [(r.get("m"), r.get("c"), r.get("n"), r.get("s"), r.get("e"), r.get("x"), r.get("t"), r.get("a"),
+                 r.get("o")) for r in d.get("data") or []]
+    except (net.ERRORS + (ValueError,)):
+        rows = _anomaly_report(proxy)
+    out = []
+    for m, c, name, board, rule, dev, need, today, state in rows:
+        if board == 8 or rule not in EM_ANOMALY or state == 2 or not isinstance(dev, (int, float)) or dev <= 0:
+            continue
+        code = ("sh" if m == 1 else "sz") + str(c)
+        label, kind = EM_ANOMALY[rule]
+        need = 0.0 if state == 1 else float(need or 0)
+        out.append({"code": code, "name": name or c, "today": today, "limit": _limit_pct(str(c), name or ""),
+                    "dev10": dev if kind == "dev" and label.startswith("10") else None,
+                    "dev30": dev if kind == "dev" and label.startswith("30") else None, "abnormal": [],
+                    "rules": [{"rule": kind, "label": label, "dev": float(dev), "need": need}], "over": need <= 0})
+    out.sort(key=lambda r: r["rules"][0]["need"])
+    return out
+
+
+def _anomaly_report(proxy):
+    """东财数据中心 RPT_WATCH_UNUSUAL_FLUCTUATE：最近一个交易日收盘后算的，换成和盘中列表一样的元组。"""
+    q = urllib.parse.urlencode({"reportName": "RPT_WATCH_UNUSUAL_FLUCTUATE", "columns": "ALL", "pageSize": 200,
+                                "pageNumber": 1, "sortColumns": "TRADE_DATE", "sortTypes": -1,
+                                "source": "WEB", "client": "WEB"})
+    d = net.get_json("https://datacenter-web.eastmoney.com/api/data/v1/get?" + q, proxy, headers=EM_DC)
+    data = ((d or {}).get("result") or {}).get("data") or []
+    last = max((r.get("TRADE_DATE") or "" for r in data), default="")
+    out = []
+    for r in data:
+        if r.get("TRADE_DATE") != last or str(r.get("IS_POSITIVE")) != "1":
+            continue
+        text, days = r.get("UNUSUAL_TYPE") or "", r.get("MAX_DAYS")
+        code = str(r.get("SECURITY_CODE") or "")
+        rule = (1 if "4次" in text or "四次" in text else 2 if "次" in text else
+                6 if "30" in text or "三十" in text or days == 30 else 4)
+        out.append((1 if str(r.get("MARKET_CODE")) == "1" else 0, code, r.get("SECURITY_NAME_ABBR"),
+                    8 if code.startswith(("4", "8", "92")) else 1, rule, r.get("DEVUATION_VALUE"),
+                    r.get("CHANGE_RATE_TARGET"), r.get("CHANGE_RATE"), 1 if str(r.get("IS_HAPPEN")) == "1" else 0))
+    return out
+
+
 def fetch_market_extremes(proxy, margin=None, prefilter=60.0, cap=150):
     """全市场里「今天可能触发严重异常波动（上涨）」的标的，以及已经卡在最后一次异常波动门口的。
 

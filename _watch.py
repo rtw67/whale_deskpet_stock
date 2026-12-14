@@ -67,6 +67,7 @@ class Watcher(Poller):
         self.stock_hist = deque(maxlen=12)     # [(t, {代码: 涨跌幅})]，算 5 分钟急涨急跌
         self.extremes = []                     # 自选股里接近严重异常波动标准的（盘面看 + 提醒）
         self.ext_at = 0.0
+        self.board_seen = 0.0                  # 盘面窗口上次画的时间（全市场涨跌统计只在盘面开着时拉）
         self.sig30_slot = ""                   # 30 分 K 已经算到哪个时间点（每 30 分钟一次）
         self.sig_day = ""                      # 日 K 买卖点今天算过没有
         self.sig_week = ""                     # 周 K 买卖点这周算过没有
@@ -123,7 +124,9 @@ class Watcher(Poller):
         etfs = market.etf_list(cfg)
         if etfs:                                                   # 配成空的就是不盯 ETF
             res["etfs"] = market.fetch_etfs(proxy, etfs)
-        if time.time() - self.market_at >= float(cfg.get("watch_market_seconds", 300)):
+        # 全市场涨跌统计只在盘面上看：盘面开着（最近 10 分钟画过）才拉，全市场要翻 50 多页
+        if time.time() - self.market_at >= float(cfg.get("watch_market_seconds", 300)) and \
+                time.time() - self.board_seen < 600:
             try:
                 res["market"] = market.fetch_market_stats(proxy)
             except net.ERRORS:
@@ -149,11 +152,14 @@ class Watcher(Poller):
         if cfg.get("watch_extremes", True) and \
                 time.time() - self.ext_at >= float(cfg.get("watch_stock_seconds", 300)):
             try:
-                margin = cfg.get("watch_extreme_margin")
-                res["extremes"] = market.fetch_market_extremes(
-                    proxy, float(margin) if margin is not None else None,
-                    float(cfg.get("watch_extreme_prefilter", 60)),
-                    int(cfg.get("watch_extreme_cap", 150)))
+                if cfg.get("watch_extreme_calc"):          # 自己算：全市场快照 + 候选逐只拉日 K，贵
+                    margin = cfg.get("watch_extreme_margin")
+                    res["extremes"] = market.fetch_market_extremes(
+                        proxy, float(margin) if margin is not None else None,
+                        float(cfg.get("watch_extreme_prefilter", 60)),
+                        int(cfg.get("watch_extreme_cap", 150)))
+                else:                                      # 默认：东财算好的预测列表，一个请求
+                    res["extremes"] = market.fetch_anomalies(proxy)
             except net.ERRORS:
                 pass
         if cfg.get("watch_t", True) and tsignal.START <= time.strftime("%H%M") <= tsignal.END:
@@ -522,6 +528,8 @@ class Watcher(Poller):
                     text = "「%s」10 日内已 %d 次上涨异常波动（%s），再一次即严重异常波动；当前窗口差 %.1f%%" % (
                         e["name"], int(r["dev"]), "、".join(d[4:6] + "-" + d[6:8] for d in r["dates"]),
                         r["need"])
+                elif r["rule"] == "times":                 # 东财的预测：只差最后一次异常波动
+                    text = "「%s」%s只差最后一次，今天再涨 %.1f%% 就触发严重异常波动" % (e["name"], r["label"], r["need"])
                 else:
                     text = "「%s」%s偏离 %+.1f%%，今天再涨 %.1f%% 就触发严重异常波动" % (
                         e["name"], r["label"], r["dev"], r["need"])

@@ -209,8 +209,9 @@ def open_board(pet, w):
         # 开着的时候跟着盯盘的数据刷新（数据变了才重画）
         _every_second(top, lambda: _w[BOARD]["shown"] != (w.updated, w.busy, w.error) and _render_board(pet, w))
 
-    if single_panel(pet, BOARD, "盘面", build) is not None and not w.idx:
-        w.refresh()                                  # 休市时也拉一次，看收盘的样子
+    w.board_seen = time.time()
+    if single_panel(pet, BOARD, "盘面", build) is not None and (not w.idx or not w.market):
+        w.refresh()                                  # 休市时也拉一次看收盘的样子；全市场统计只在盘面开着时拉
     _render_board(pet, w)
 
 
@@ -288,6 +289,7 @@ def _reset_layout(pet, w):
 def _render_board(pet, w):
     if not panel_alive(BOARD):
         return
+    w.board_seen = time.time()                       # 盘面开着：盯盘接着拉全市场涨跌统计
     st = _w[BOARD]
     st["shown"] = (w.updated, w.busy, w.error)
     box = st["box"]
@@ -662,7 +664,8 @@ def _m_extremes(pet, body, w, head, title):
         row.pack(fill="x")
         tk.Label(row, text=(e.get("name") or "")[:6], bg=BG, fg=MSG_FG, font=(FONT, 9), width=8,
                  anchor="w").pack(side="left")
-        label = "已 %d 次异动" % int(r["dev"]) if r["rule"] == "triple" else "%s %+.1f%%" % (r["label"], r["dev"])
+        label = "已 %d 次异动" % int(r["dev"]) if r["rule"] == "triple" else r["label"] if r["rule"] == "times" \
+            else "%s %+.1f%%" % (r["label"], r["dev"])
         tk.Label(row, text=label, bg=BG, fg=UP_FG, font=(FONT, 9, "bold"), width=12,
                  anchor="w").pack(side="left")
         if r["need"] > 0:
