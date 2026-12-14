@@ -24,9 +24,9 @@ from datetime import date, datetime, timedelta
 from deskpet import net
 from deskpet.util import data_path, load_json, save_json
 
-from _common import NAME, Poller
+from _common import NAME, Poller, url
 
-URL = "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+URL = "/api/data/v1/get?"                       # 东财数据中心（_common.HOSTS 的 em_data）下的路径
 FILE = "stock_calendar.json"           # 拉到的事件（开桌宠没网时也有得看）、提醒过哪些
 
 # 会议 / 事件：(匹配类型或名称的正则, 地区, 显示的名字（None = 用原名）, 时间)
@@ -154,7 +154,7 @@ def fetch_events(proxy, start, end, extra=()):
                                     "sortColumns": "START_DATE", "sortTypes": 1,
                                     "filter": "(END_DATE>='%s')(START_DATE<'%s')" % (start, end),
                                     "source": "WEB", "client": "WEB", "columns": "ALL"})
-        res = (net.get_json(URL + q, proxy) or {}).get("result") or {}
+        res = (net.get_json(url("em_data", URL) + q, proxy) or {}).get("result") or {}
         rows += res.get("data") or []
         if page >= (res.get("pages") or 1):
             break

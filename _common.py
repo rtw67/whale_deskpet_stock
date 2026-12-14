@@ -44,6 +44,51 @@ def save_state():
         pass
 
 
+# ---------------------------------------------------------------------- 接口地址
+# 各数据源的地址前缀（名字 -> 地址），代码里一律 url("名字", "路径") 取；接口搬家了在 config 的 stock.hosts 里改：
+#     "hosts": {"em_anomaly": "https://新地址/price-anomaly/list?...", "qq_app": "https://..."}
+# 关掉某家数据源（备用链会跳到下一家）：stock.sources_off: ["同花顺"]。先后顺序固定：东财 -> 同花顺 -> 腾讯 -> 新浪。
+HOSTS = {
+    "em_push2": "https://push2.eastmoney.com",              # 东财实时行情、列表
+    "em_his": "https://push2his.eastmoney.com",             # 东财 K 线、分时
+    "em_data": "https://datacenter-web.eastmoney.com",      # 东财数据中心（日历、财报、龙虎榜、异动日报）
+    "em_news": "https://np-weblist.eastmoney.com",          # 东财 7×24 快讯
+    # 东财 App「严重异动预测」（非公开接口，最可能变）：整条地址
+    "em_anomaly": "https://dycalchis.eastmoney.com/price-anomaly/list?team=h5&product=EastMoney&client=WAP"
+                  "&version=9001&name=WAP&user=123&pageSize=500&pageNo=1",
+    "ths": "https://d.10jqka.com.cn",                       # 同花顺
+    "qq_quote": "https://qt.gtimg.cn",                      # 腾讯实时行情
+    "qq_app": "https://web.ifzq.gtimg.cn",                  # 腾讯 K 线、分时
+    "qq_app2": "https://proxy.finance.qq.com/ifzqgtimg",    # 腾讯 K 线的另一个入口（qq_app 不通时）
+    "qq_mkline": "https://ifzq.gtimg.cn",                   # 腾讯 30 分 K
+    "sina_hq": "https://hq.sinajs.cn",                      # 新浪实时行情
+    "sina_vip": "https://vip.stock.finance.sina.com.cn",    # 新浪板块、资金流、全市场、成分股
+    "sina_quotes": "https://quotes.sina.cn",                # 新浪 K 线
+    "sina_zhibo": "https://zhibo.sina.com.cn",              # 新浪快讯
+    "csindex": "https://oss-ch.csindex.com.cn",             # 中证指数成分股
+    "sse": "https://query.sse.com.cn",                      # 上交所（ETF 份额）
+    "szse": "https://www.szse.cn/api",                      # 深交所（ETF 份额）
+}
+SOURCE_OF = {"em": "东财", "ths": "同花顺", "qq": "腾讯", "sina": "新浪"}     # 名字前缀 -> 数据源
+_hosts = dict(HOSTS)
+_off = set()
+
+
+def configure(cfg):
+    """按 config 换地址、关数据源。poll 里每次都调（便宜），config 改了热生效。"""
+    _hosts.clear()
+    _hosts.update(HOSTS, **{k: v for k, v in (cfg.get("hosts") or {}).items() if v})
+    _off.clear()
+    _off.update(cfg.get("sources_off") or [])
+
+
+def url(name, path=""):
+    """接口地址 = 地址前缀 + 路径。这家数据源被关掉了就抛 OSError（调用方的备用链会换下一家）。"""
+    if SOURCE_OF.get(name.split("_")[0]) in _off:
+        raise OSError("%s 在 config 里关掉了" % SOURCE_OF[name.split("_")[0]])
+    return _hosts[name].rstrip("/") + path if path else _hosts[name]
+
+
 # ---------------------------------------------------------------------- 小工具
 def pmap(fn, items, workers=6):
     """并发跑 fn(item)，保持顺序。"""

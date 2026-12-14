@@ -22,15 +22,15 @@ from datetime import datetime, timedelta
 from deskpet import net
 
 import _market as market
-from _common import SIGNED_YI, YI, Poller, fmt_amount
+from _common import SIGNED_YI, YI, Poller, fmt_amount, url
 
 SHARES_FROM = "17:00"            # 收盘后几点开始查
 SHARES_EVERY = 1800              # 多久查一次（秒）
 KEEP_DAYS = 60                   # 每只存多少天
-SSE_URL = ("https://query.sse.com.cn/commonQuery.do?isPagination=true&pageHelp.pageSize=500&pageHelp.pageNo=%d"
+# 路径（主机见 _common.HOSTS：sse / szse）
+SSE_URL = ("/commonQuery.do?isPagination=true&pageHelp.pageSize=500&pageHelp.pageNo=%d"
            "&sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L&STAT_DATE=%s&jsonCallBack=")
-SZSE_URL = ("https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&TABKEY=tab1"
-            "&txtQueryKeyAndJC=%s")
+SZSE_URL = "/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&TABKEY=tab1&txtQueryKeyAndJC=%s"
 
 
 # ---------------------------------------------------------------------- 拉取
@@ -38,7 +38,7 @@ def fetch_sse(proxy, date=""):
     """上交所 ETF 规模 -> (日期, {六位代码: 份})。date 空 = 最新一天；那天没数据返回 ("", {})。"""
     out, day, page = {}, "", 1
     while True:
-        d = net.get_json(SSE_URL % (page, date), proxy, headers={"Referer": "https://www.sse.com.cn/"},
+        d = net.get_json(url("sse", SSE_URL) % (page, date), proxy, headers={"Referer": "https://www.sse.com.cn/"},
                          timeout=20)                                # 不带 Referer 会 400
         ph = d.get("pageHelp") or {}
         rows = ph.get("data") or []
@@ -58,7 +58,7 @@ def fetch_szse(proxy, codes):
     """深交所 ETF 列表 -> (日期, {六位代码: 份})。只能一只只查（全表 55 页）。"""
     out, day = {}, ""
     for c in codes:
-        tab = net.get_json(SZSE_URL % c, proxy, headers={"Referer": "https://www.szse.cn/"}, timeout=20)[0]
+        tab = net.get_json(url("szse", SZSE_URL) % c, proxy, headers={"Referer": "https://www.szse.cn/"}, timeout=20)[0]
         m = re.search(r"（(\d{4}-\d{2}-\d{2})）", str((tab["metadata"].get("cols") or {}).get("dqgm")))
         day = m.group(1) if m else day
         for r in tab.get("data") or []:

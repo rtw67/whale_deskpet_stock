@@ -16,11 +16,11 @@ import time
 
 from deskpet import net
 
-from _common import NAME, Poller, in_session
+from _common import NAME, Poller, in_session, url
 
-EM_URL = ("https://np-weblist.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724"
-          "&fastColumn=102&sortEnd=&pageSize=%d&req_trace=%d")
-SINA_URL = "https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=%d&zhibo_id=152"
+# 路径（主机见 _common.HOSTS：em_news / sina_zhibo）
+EM_URL = "/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=%d&req_trace=%d"
+SINA_URL = "/api/zhibo/feed?page=1&page_size=%d&zhibo_id=152"
 KEEP = 100                                        # 列表最多留几条
 
 
@@ -41,7 +41,7 @@ def _code(s):
 
 
 def fetch_em(proxy, limit=50):
-    d = net.get_json(EM_URL % (limit, int(time.time() * 1000)), proxy, retry=False)
+    d = net.get_json(url("em_news", EM_URL) % (limit, int(time.time() * 1000)), proxy, retry=False)
     out = []
     for r in ((d or {}).get("data") or {}).get("fastNewsList") or []:
         out.append({"id": "em:%s" % r.get("code"), "time": r.get("showTime") or "",
@@ -55,7 +55,7 @@ def fetch_em(proxy, limit=50):
 
 
 def fetch_sina(proxy, limit=50):
-    d = net.get_json(SINA_URL % limit, proxy)
+    d = net.get_json(url("sina_zhibo", SINA_URL) % limit, proxy)
     out = []
     for r in ((((d or {}).get("result") or {}).get("data") or {}).get("feed") or {}).get("list") or []:
         text = re.sub(r"<[^>]+>", "", r.get("rich_text") or "").strip()

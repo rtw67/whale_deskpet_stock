@@ -25,9 +25,9 @@ from datetime import datetime, timedelta
 from deskpet import net
 
 import _dsa as dsa
-from _common import MONEY, NAME, fmt_amount, fmt_pct, save_state, state_part
+from _common import MONEY, NAME, fmt_amount, fmt_pct, save_state, state_part, url
 
-API = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+API = "/api/data/v1/get"                        # 东财数据中心（_common.HOSTS 的 em_data）下的路径
 
 FORECAST_COLS = ("SECURITY_CODE,SECURITY_NAME_ABBR,NOTICE_DATE,REPORT_DATE,PREDICT_FINANCE_CODE,"
                  "PREDICT_TYPE,PREDICT_AMT_LOWER,ADD_AMP_LOWER,PREDICT_CONTENT")
@@ -48,7 +48,7 @@ def _query(proxy, report, cols, sort, flt, pages=5):
         q = urllib.parse.urlencode({"reportName": report, "columns": cols, "sortColumns": sort,
                                     "sortTypes": -1, "pageNumber": page, "pageSize": 100,
                                     "filter": flt, "source": "WEB", "client": "WEB"})
-        res = (net.get_json(API + "?" + q, proxy, timeout=15) or {}).get("result") or {}
+        res = (net.get_json(url("em_data", API) + "?" + q, proxy, timeout=15) or {}).get("result") or {}
         rows = res.get("data") or []
         out += rows
         if len(rows) < 100 or page >= (res.get("pages") or 1):

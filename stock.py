@@ -20,6 +20,9 @@ desktop-pet 的 config.json 里：
     model       ""         写了就用本机 Claude Code 那套代理（ANTHROPIC_* 环境变量）的这个模型，
                            比如 "deepseek-v4-flash"；不写就用 DSA 自己 .env 里配的模型
     proxy       ""         行情 / 新闻要走的代理，比如 socks5h://主机:端口（本机和模型代理不走）
+    hosts       {}         接口搬家了在这里改地址，不用改代码：{"em_anomaly": "https://...", "qq_app": "https://..."}；
+                           名字和默认地址见 _common.HOSTS（东财 em_*、同花顺 ths、腾讯 qq_*、新浪 sina_*、中证 csindex …）
+    sources_off []         关掉某家数据源，备用链自动跳到下一家：["同花顺"]（东财 / 同花顺 / 腾讯 / 新浪）
     port        47831      收报告的本地端口（自动告诉 DSA，不用改它的 .env）
     auto        true       交易日自动跑
     run_at      "15:40"    几点之后跑（工作日；节假日 DSA 自己会跳过）
@@ -166,6 +169,7 @@ import _shares as shares                                   # noqa: E402
 import _strategy as strategy                               # noqa: E402
 import _views as views                                     # noqa: E402
 import _watch as watch                                     # noqa: E402
+import _common as common                                   # noqa: E402
 from _common import BIG, NAME, SHORT, fmt_amount, load_state  # noqa: E402
 
 # 选股策略的菜单图标：策略名 -> icons/menu_<名字>.png
@@ -212,6 +216,7 @@ def poll(pet, now):
     c = pet.ext_cfg(NAME)
     if not c.get("enabled"):
         return
+    common.configure(c)                              # 接口地址、关掉的数据源（config 改了马上生效）
     p = _parts(pet)
     dsa.serve(pet)
     dsa.check(pet, now)

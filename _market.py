@@ -27,7 +27,7 @@ from deskpet import net
 from deskpet.util import data_path, load_json, save_json
 
 import _xls as xls
-from _common import Pause, pmap
+from _common import Pause, pmap, url
 
 INDEXES = ["1.000001", "0.399001", "0.399006", "1.000688", "1.000300"]
 EM_PAUSE = 600                                    # 东财断了以后多久不再试（秒）
@@ -73,7 +73,7 @@ def _eastmoney(url, proxy):
 def _ths(path, proxy):
     """同花顺 d.10jqka.com.cn 的 JSONP -> dict。断了 THS_PAUSE 秒内直接跳过（抛 OSError），调用方换东财。"""
     def get():
-        t = net.get_bytes("https://d.10jqka.com.cn/v6/" + path, proxy, headers=THS_REF, retry=False)
+        t = net.get_bytes(url("ths", "/v6/") + path, proxy, headers=THS_REF, retry=False)
         t = t.decode("utf-8", "replace")
         return json.loads(t[t.find("(") + 1:t.rfind(")")])
     return _ths_pause.call(get)
@@ -92,7 +92,7 @@ def ths_realhead(proxy, code):
 def sina_quotes(proxy, codes):
     """新浪 hq.sinajs.cn，GBK -> [(sh000001, 字段列表)]，按返回的顺序。
     字段：名称,今开,昨收,现价,最高,最低,买一,卖一,成交量,成交额,…,日期,时间。"""
-    raw = net.get_bytes("https://hq.sinajs.cn/list=" + ",".join(codes), proxy, headers=SINA_REF)
+    raw = net.get_bytes(url("sina_hq", "/list=") + ",".join(codes), proxy, headers=SINA_REF)
     out = []
     for line in raw.decode("gb18030", "replace").splitlines():
         if '="' in line:
@@ -133,7 +133,7 @@ def fetch_global(proxy):
     try:
         q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f3,f12,f13,f124",
                                     "secids": ",".join(s for _, s, _ in GLOBAL)})
-        rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
+        rows = _eastmoney(url("em_push2", "/api/qt/ulist.np/get?") + q, proxy)
         got = {"%s.%s" % (r.get("f13"), r.get("f12")): r for r in rows}
         out = [{"name": n, "price": got[s].get("f2"), "pct": got[s].get("f3"), "at": got[s].get("f124")}
                for n, s, _ in GLOBAL if s in got and isinstance(got[s].get("f2"), (int, float))]
@@ -147,7 +147,7 @@ def fetch_global(proxy):
 def _sina_global(proxy):
     """新浪：港股 rt_hk（开盘 2、昨收 3、最新价 6、涨跌幅 8、日期 17、时间 18），日韩 b_（价 1、涨跌幅 3、日期 6、时间 7），
     期货 hf_（价 0、昨结算 7、日期 12、时间 6）。时间都是北京时间。"""
-    raw = net.get_bytes("https://hq.sinajs.cn/list=" + ",".join(c for _, _, c in GLOBAL), proxy, headers=SINA_REF)
+    raw = net.get_bytes(url("sina_hq", "/list=") + ",".join(c for _, _, c in GLOBAL), proxy, headers=SINA_REF)
     text = raw.decode("gb18030", "replace")
     out = []
     for name, _, code in GLOBAL:
@@ -181,7 +181,7 @@ def _ths_index(proxy, code):
 def _em_indexes(proxy):
     q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f3,f6,f12,f14,f104,f105,f124",
                                 "secids": ",".join(INDEXES)})
-    rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
+    rows = _eastmoney(url("em_push2", "/api/qt/ulist.np/get?") + q, proxy)
     return [{"code": r.get("f12"), "name": r.get("f14"), "pct": r.get("f3"), "price": r.get("f2"),
              "amount": r.get("f6"), "up": r.get("f104"), "down": r.get("f105"), "at": r.get("f124")}
             for r in rows]
@@ -231,7 +231,7 @@ def _fetch_boards(proxy, limit, desc, concept, by):
                                 "fs": "m:90+t:%d" % (3 if concept else 2),
                                 "fields": "f3,f12,f14,f6,f62"})
     try:
-        rows = _eastmoney("https://push2.eastmoney.com/api/qt/clist/get?" + q, proxy)
+        rows = _eastmoney(url("em_push2", "/api/qt/clist/get?") + q, proxy)
         return [{"code": r.get("f12"), "name": r.get("f14"), "pct": r.get("f3"), "inflow": r.get("f62"),
                  "amount": r.get("f6")}
                 for r in rows], "东财"
@@ -247,8 +247,8 @@ def _fetch_boards(proxy, limit, desc, concept, by):
 def _sina_flow(proxy, limit, desc):
     """新浪行业板块资金流（MoneyFlow.ssl_bkzj_bk，fenlei=0 是新浪行业，和 newSinaHy 的板块对得上）。"""
     q = urllib.parse.urlencode({"page": 1, "num": limit, "sort": "netamount", "asc": 0 if desc else 1, "fenlei": 0})
-    rows = net.get_json("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-                        "MoneyFlow.ssl_bkzj_bk?" + q, proxy, headers=SINA_REF)
+    rows = net.get_json(url("sina_vip", "/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk?") + q, proxy,
+                        headers=SINA_REF)
     out = []
     for r in rows or []:
         try:
@@ -268,7 +268,7 @@ def _sina_boards(proxy):
     at, data = _cache["sina_boards"]
     if time.time() - at < 20:
         return data
-    raw = net.get_bytes("https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php", proxy, headers=SINA_REF)
+    raw = net.get_bytes(url("sina_vip", "/q/view/newSinaHy.php"), proxy, headers=SINA_REF)
     text = raw.decode("gb18030", "replace")
     try:
         d = json.loads(text[text.find("{"):text.rfind("}") + 1])
@@ -309,15 +309,13 @@ def _limit_pct(code, name):
 
 
 def _market_url(pn):
-    return "https://push2.eastmoney.com/api/qt/clist/get?" + urllib.parse.urlencode(
+    return url("em_push2", "/api/qt/clist/get?") + urllib.parse.urlencode(
         {"pn": pn, "pz": MARKET_PAGE, "po": 1, "np": 1, "fltt": 2, "invt": 2, "fid": "f3",
          "fs": MARKET_FS, "fields": "f2,f3,f12,f14,f24"})
 
 
-SINA_MKT = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-            "Market_Center.getHQNodeData")
-SINA_CNT = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-            "Market_Center.getHQNodeStockCount?node=hs_a")
+SINA_MKT = "/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"                 # 新浪 sina_vip 下的路径
+SINA_CNT = "/quotes_service/api/json_v2.php/Market_Center.getHQNodeStockCount?node=hs_a"
 
 
 def fetch_market_rows(proxy):
@@ -362,14 +360,14 @@ def _em_market_rows(proxy):
 
 def _sina_market_rows(proxy):
     """新浪：hs_a 全部 A 股，每页也是 100 条，并发翻页。-> [(代码, 名称, 涨跌幅, None, None)]"""
-    total = int(net.get_bytes(SINA_CNT, proxy).decode("gb18030", "replace").strip().strip('"') or 0)
+    total = int(net.get_bytes(url("sina_vip", SINA_CNT), proxy).decode("gb18030", "replace").strip().strip('"') or 0)
     pages = (total + MARKET_PAGE - 1) // MARKET_PAGE
     if not pages:
         raise OSError("新浪没返回股票总数")
 
     def page(n):
         q = urllib.parse.urlencode({"page": n, "num": MARKET_PAGE, "sort": "symbol", "asc": 1, "node": "hs_a"})
-        raw = net.get_bytes(SINA_MKT + "?" + q, proxy, headers=SINA_REF).decode("gb18030", "replace")
+        raw = net.get_bytes(url("sina_vip", SINA_MKT) + "?" + q, proxy, headers=SINA_REF).decode("gb18030", "replace")
         return json.loads(raw)
     rows = [r for chunk in pmap(page, range(1, pages + 1), workers=8) for r in chunk if r]
     if not rows:
@@ -414,14 +412,14 @@ UNIVERSES = {"A500": "000510", "沪深300": "000300", "中证500": "000905", "�
 UNIVERSE_DAYS = 7                                  # 成分股多久重新拉一次（指数半年调一次样，一周足够新）
 
 
-CSI_CONS = "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/cons/%scons.xls"
+CSI_CONS = "/static/html/csindex/public/uploads/file/autofile/cons/%scons.xls"           # csindex 下的路径
 
 
 def fetch_index_members(proxy, index_code):
     """指数成分股 -> 六位代码集合。中证指数官网的成分股名单（.xls，用 _xls 读字符串表）；
     拉不到再用新浪「最新成分」页（新浪的翻页会重复，凑不齐时宁可不用）。"""
     try:
-        raw = net.get_bytes(CSI_CONS % index_code, proxy, headers={"Referer": "https://www.csindex.com.cn/"},
+        raw = net.get_bytes(url("csindex", CSI_CONS % index_code), proxy, headers={"Referer": "https://www.csindex.com.cn/"},
                             timeout=25)
         codes = {s for s in xls.xls_strings(raw) if re.fullmatch(r"\d{6}", s)} - {index_code}
         if len(codes) >= 30:
@@ -430,9 +428,8 @@ def fetch_index_members(proxy, index_code):
         pass
     out = set()
     for page in range(1, 60):
-        url = ("https://vip.stock.finance.sina.com.cn/corp/view/vII_NewestComponent.php?page=%d&indexid=%s"
-               % (page, index_code))
-        text = net.get_bytes(url, proxy, headers=SINA_REF, timeout=20).decode("gb18030", "replace")
+        page_url = url("sina_vip", "/corp/view/vII_NewestComponent.php?page=%d&indexid=%s") % (page, index_code)
+        text = net.get_bytes(page_url, proxy, headers=SINA_REF, timeout=20).decode("gb18030", "replace")
         codes = re.findall(r'<td><div align="center">(\d{6})</div></td>', text)
         if not codes or set(codes) <= out:
             break
@@ -519,7 +516,7 @@ def fetch_stock_quotes(proxy, codes):
         q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f3,f6,f10,f12,f14,f15,f16,f124",
                                     "secids": ",".join("116." + c[2:] if c.startswith("hk") else _secid(c)
                                                        for c in want.values())})
-        rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
+        rows = _eastmoney(url("em_push2", "/api/qt/ulist.np/get?") + q, proxy)
         for r in rows:
             code = want.get(str(r.get("f12")))
             if not code:
@@ -581,7 +578,7 @@ def _bars(proxy, code, period="day", n=70):
         q = urllib.parse.urlencode({"secid": _secid(code), "klt": PERIOD_KLT[period], "fqt": 1, "lmt": n,
                                     "end": "20500101", "fields1": "f1,f2,f3",
                                     "fields2": "f51,f53,f54,f55,f56"})
-        d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/kline/get?" + q,
+        d = _em.call(lambda: net.get_json(url("em_his", "/api/qt/stock/kline/get?") + q,
                                           proxy, retry=False))
         rows = ((d or {}).get("data") or {}).get("klines") or []
         return [(_bar_key(f[0]), float(f[1]), float(f[2]), float(f[3]), _num(f[4]) if len(f) > 4 else None)
@@ -603,11 +600,11 @@ def _bars(proxy, code, period="day", n=70):
 
     def qq():
         if period == "30m":
-            d = net.get_json("https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=%s,m30,,%d" % (code, n), proxy)
+            d = net.get_json(url("qq_mkline", "/appstock/app/kline/mkline?param=%s,m30,,%d") % (code, n), proxy)
             rows = ((d.get("data") or {}).get(code) or {}).get("m30") or []
         else:
             kind = "week" if period == "week" else "day"
-            d = net.get_json("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,%s,,,%d,qfq"
+            d = net.get_json(url("qq_app", "/appstock/app/fqkline/get?param=%s,%s,,,%d,qfq")
                              % (code, kind, n), proxy)
             data = (d.get("data") or {}).get(code) or {}
             rows = data.get("qfq" + kind) or data.get(kind) or []
@@ -617,7 +614,7 @@ def _bars(proxy, code, period="day", n=70):
     def sina():
         scale = {"30m": 30, "day": 240, "week": 1200}[period]
         q = urllib.parse.urlencode({"symbol": code, "scale": scale, "ma": "no", "datalen": n})
-        rows = net.get_json("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?" + q,
+        rows = net.get_json(url("sina_quotes", "/cn/api/json_v2.php/CN_MarketDataService.getKLineData?") + q,
                             proxy)
         return [(_bar_key(r["day"]), float(r["close"]), float(r["high"]), float(r["low"]), _num(r.get("volume")))
                 for r in rows or []]
@@ -653,7 +650,7 @@ def kline(proxy, code, period="day", n=120, min_bars=2):
         secid = HK_INDEX_SECID.get(code) or ("116." + code[2:] if hk else _secid(code))
         q = urllib.parse.urlencode({"secid": secid, "klt": KLT[period], "fqt": 1, "lmt": n, "end": "20500101",
                                     "fields1": "f1,f2,f3", "fields2": "f51,f52,f53,f54,f55,f56"})
-        d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/kline/get?" + q,
+        d = _em.call(lambda: net.get_json(url("em_his", "/api/qt/stock/kline/get?") + q,
                                           proxy, retry=False))
         rows = ((d or {}).get("data") or {}).get("klines") or []
         return [(_bar_key(f[0]), float(f[1]), float(f[2]), float(f[3]), float(f[4]), _num(f[5]))
@@ -677,7 +674,7 @@ def kline(proxy, code, period="day", n=120, min_bars=2):
         kind = QQ_PERIOD[period]
 
         def rows_of(fq):
-            d = net.get_json("https://%s/appstock/app/fqkline/get?param=%s,%s,,,%d,%s" % (host, code, kind, n, fq),
+            d = net.get_json(url(host, "/appstock/app/fqkline/get?param=%s,%s,,,%d,%s") % (code, kind, n, fq),
                              proxy)
             data = (d.get("data") or {}).get(code) or {}
             return [(_bar_key(b[0]), float(b[1]), float(b[2]), float(b[3]), float(b[4]), _num(b[5]))
@@ -697,12 +694,12 @@ def kline(proxy, code, period="day", n=120, min_bars=2):
         if hk:
             raise OSError("新浪这个接口没有港股")
         q = urllib.parse.urlencode({"symbol": code, "scale": SINA_SCALE[period], "ma": "no", "datalen": n})
-        rows = net.get_json("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?" + q,
+        rows = net.get_json(url("sina_quotes", "/cn/api/json_v2.php/CN_MarketDataService.getKLineData?") + q,
                             proxy)
         return [(_bar_key(r["day"]), float(r["open"]), float(r["close"]), float(r["high"]), float(r["low"]),
                  _num(r.get("volume"))) for r in rows or []]
 
-    for get in (em, ths, qq("web.ifzq.gtimg.cn"), qq("proxy.finance.qq.com/ifzqgtimg"), sina):
+    for get in (em, ths, qq("qq_app"), qq("qq_app2"), sina):
         try:
             bars = get()
         except (net.ERRORS + (ValueError, KeyError, IndexError)):
@@ -720,7 +717,7 @@ def quote_detail(proxy, code):
         secid = HK_INDEX_SECID.get(code) or ("116." + code[2:] if hk else _secid(code))
         q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "secid": secid,
                                     "fields": "f43,f44,f45,f46,f48,f50,f58,f60,f116,f162,f167,f168,f170"})
-        d = _em.call(lambda: net.get_json("https://push2.eastmoney.com/api/qt/stock/get?" + q, proxy,
+        d = _em.call(lambda: net.get_json(url("em_push2", "/api/qt/stock/get?") + q, proxy,
                                           timeout=8, retry=False))
         r = (d or {}).get("data") or {}
         if isinstance(r.get("f43"), (int, float)):
@@ -730,7 +727,7 @@ def quote_detail(proxy, code):
                     "pe": _num(r.get("f162")), "pb": _num(r.get("f167")), "mcap": _num(r.get("f116")), "src": "东财"}
     except net.ERRORS:
         pass
-    raw = net.get_bytes("https://qt.gtimg.cn/q=" + ("r_" + code if hk else code), proxy)
+    raw = net.get_bytes(url("qq_quote", "/q=") + ("r_" + code if hk else code), proxy)
     f = raw.decode("gb18030", "replace").split('"')[1].split("~") if '"' in raw.decode("gb18030", "replace") else []
     if len(f) < 50:
         raise OSError("%s 的报价拉不到" % code)
@@ -900,7 +897,7 @@ def fetch_abnormal_triggers(proxy, days=45):
                                     "filter": "(TRADE_DATE>='%s')" % since, "pageNumber": page,
                                     "pageSize": 500, "sortColumns": "TRADE_DATE", "sortTypes": -1,
                                     "source": "WEB", "client": "WEB"})
-        d = net.get_json("https://datacenter-web.eastmoney.com/api/data/v1/get?" + q, proxy, timeout=20)
+        d = net.get_json(url("em_data", "/api/data/v1/get?") + q, proxy, timeout=20)
         res = (d or {}).get("result") or {}
         for r in res.get("data") or []:
             if not ABNORMAL_RE.search(r.get("EXPLANATION") or ""):
@@ -963,8 +960,7 @@ def fetch_anomalies(proxy):
     北交所不算。"""
     try:
         d = json.loads(net.get_bytes(
-            "https://dycalchis.eastmoney.com/price-anomaly/list?team=h5&product=EastMoney&client=WAP&version=9001"
-            "&name=WAP&user=123&pageSize=500&pageNo=1", proxy, headers=EM_H5))
+            url("em_anomaly", ""), proxy, headers=EM_H5))
         if d.get("result") != 0:
             raise OSError(d.get("msg") or "东财异动预测没返回")
         rows = [(r.get("m"), r.get("c"), r.get("n"), r.get("s"), r.get("e"), r.get("x"), r.get("t"), r.get("a"),
@@ -991,7 +987,7 @@ def _anomaly_report(proxy):
     q = urllib.parse.urlencode({"reportName": "RPT_WATCH_UNUSUAL_FLUCTUATE", "columns": "ALL", "pageSize": 200,
                                 "pageNumber": 1, "sortColumns": "TRADE_DATE", "sortTypes": -1,
                                 "source": "WEB", "client": "WEB"})
-    d = net.get_json("https://datacenter-web.eastmoney.com/api/data/v1/get?" + q, proxy, headers=EM_DC)
+    d = net.get_json(url("em_data", "/api/data/v1/get?") + q, proxy, headers=EM_DC)
     data = ((d or {}).get("result") or {}).get("data") or []
     last = max((r.get("TRADE_DATE") or "" for r in data), default="")
     out = []
@@ -1114,7 +1110,7 @@ def fetch_members(proxy, board, limit=30):
         q = urllib.parse.urlencode({"pn": 1, "pz": limit, "po": 1, "np": 1, "fltt": 2, "invt": 2,
                                     "fid": "f3", "fs": "b:" + code, "fields": "f2,f3,f6,f8,f12,f14,f62"})
         try:
-            rows = _eastmoney("https://push2.eastmoney.com/api/qt/clist/get?" + q, proxy)
+            rows = _eastmoney(url("em_push2", "/api/qt/clist/get?") + q, proxy)
             return [{"code": r.get("f12"), "name": r.get("f14"), "price": r.get("f2"), "pct": r.get("f3"),
                      "amount": r.get("f6"), "turnover": r.get("f8"), "inflow": r.get("f62")}
                     for r in rows], "东财"
@@ -1125,8 +1121,7 @@ def fetch_members(proxy, board, limit=30):
                 raise OSError("东财暂时连不上，新浪也没有「%s」这个板块" % base)
             code = same[0]["code"]
     q = urllib.parse.urlencode({"page": 1, "num": limit, "sort": "changepercent", "asc": 0, "node": code})
-    raw = net.get_bytes("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-                        "Market_Center.getHQNodeData?" + q, proxy, headers=SINA_REF)
+    raw = net.get_bytes(url("sina_vip", SINA_MKT) + "?" + q, proxy, headers=SINA_REF)
     out = []
     for r in json.loads(raw.decode("gb18030", "replace") or "[]"):
         def num(k):
@@ -1146,7 +1141,7 @@ def _em_trends(proxy, code, ndays):
     """东财 push2his 分时 -> (昨收, {YYYYMMDD: 分时})。"""
     q = urllib.parse.urlencode({"secid": ("1." if code.startswith("sh") else "0.") + code[2:], "ndays": ndays,
                                 "fields1": "f1,f2,f8", "fields2": "f51,f53,f57", "iscr": 0})
-    d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/trends2/get?" + q, proxy,
+    d = _em.call(lambda: net.get_json(url("em_his", "/api/qt/stock/trends2/get?") + q, proxy,
                                       timeout=15, retry=False))
     data = d.get("data") or {}
     days = {}
@@ -1164,7 +1159,7 @@ def _em_trends(proxy, code, ndays):
 def _sina_bars(proxy, code, n):
     """新浪 5 分钟 K 线（最近 n 根）-> {YYYYMMDD: 分时}。"""
     q = urllib.parse.urlencode({"symbol": code, "scale": 5, "ma": "no", "datalen": n})
-    rows = net.get_json("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?" + q,
+    rows = net.get_json(url("sina_quotes", "/cn/api/json_v2.php/CN_MarketDataService.getKLineData?") + q,
                         proxy, timeout=15)
     days = {}
     for r in rows or []:
@@ -1178,7 +1173,7 @@ def _sina_bars(proxy, code, n):
 
 def _qq_days(proxy, code):
     """腾讯 5 日分时（给的是累计成交额，这里拆回每分钟）-> {YYYYMMDD: 分时}。前几天分时的最后兜底。"""
-    d = net.get_json("https://web.ifzq.gtimg.cn/appstock/app/day/query?code=" + code, proxy, timeout=15)
+    d = net.get_json(url("qq_app", "/appstock/app/day/query?code=") + code, proxy, timeout=15)
     days = {}
     for day in ((d.get("data") or {}).get(code) or {}).get("data") or []:
         last, mins = 0.0, []
@@ -1198,7 +1193,7 @@ def _qq_days(proxy, code):
 def qq_quotes(proxy, codes):
     """腾讯实时行情 -> {sh000001: {...}}。GBK；字段 1 名称、3 现价、30 时间、32 涨跌幅、37 成交额（万元）。
     港股（hk00883 / 实时的 r_hk00883，键都是 hk00883）：时间写成 2026/12/11 13:13:37，成交额就是港元，49 不是量比。"""
-    raw = net.get_bytes("https://qt.gtimg.cn/q=" + ",".join(codes), proxy)
+    raw = net.get_bytes(url("qq_quote", "/q=") + ",".join(codes), proxy)
     out = {}
     for line in raw.decode("gb18030", "replace").splitlines():
         if '="' not in line:
@@ -1303,7 +1298,7 @@ def stock_minutes(proxy, code):
         q = urllib.parse.urlencode({"secid": HK_INDEX_SECID.get(code) or
                                     ("116." if hk else "1." if code.startswith("sh") else "0.") + code[2:],
                                     "ndays": 1, "fields1": "f1,f2,f8", "fields2": "f51,f53,f57", "iscr": 0})
-        d = _em.call(lambda: net.get_json("https://push2his.eastmoney.com/api/qt/stock/trends2/get?" + q, proxy,
+        d = _em.call(lambda: net.get_json(url("em_his", "/api/qt/stock/trends2/get?") + q, proxy,
                                           timeout=10, retry=False))
         data = d.get("data") or {}
         mins, day = [], ""
@@ -1317,7 +1312,7 @@ def stock_minutes(proxy, code):
             return {"pre": data.get("preClose"), "day": day.replace("-", ""), "mins": mins, "src": "东财"}
     except net.ERRORS:
         pass
-    d = net.get_json("https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=" + code, proxy, timeout=10)
+    d = net.get_json(url("qq_app", "/appstock/app/minute/query?code=") + code, proxy, timeout=10)
     x = (d.get("data") or {}).get(code) or {}
     raw = (x.get("data") or {}).get("data") or []
     qt = (x.get("qt") or {}).get(code) or []
@@ -1506,7 +1501,7 @@ def _em_prices(proxy, codes):
     q = urllib.parse.urlencode({"fltt": 2, "invt": 2, "fields": "f2,f12",
                                 "secids": ",".join(("1." if c.startswith("sh") else "0.") + c[2:]
                                                    for c in codes)})
-    rows = _eastmoney("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q, proxy)
+    rows = _eastmoney(url("em_push2", "/api/qt/ulist.np/get?") + q, proxy)
     by6 = {str(r.get("f12")): r.get("f2") for r in rows
            if isinstance(r.get("f2"), (int, float)) and r["f2"] > 0}
     return {c: by6[c[2:]] for c in codes if c[2:] in by6}
