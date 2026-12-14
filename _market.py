@@ -198,10 +198,29 @@ def _sina_indexes(proxy):
 
 
 # ---------------------------------------------------------------------- 板块
+BOARD_TTL = 20                    # 行业板块全表留多久（秒）：一轮盯盘里领涨、领跌各要一次，共用一份
+
+
 def fetch_boards(proxy, limit=50, desc=True, concept=False, by="pct"):
     """行业（或概念）板块按涨跌幅（by="pct"）或主力净流入（by="inflow"）排 -> (列表, 来源)。
     东财带主力净流入和成交额；新浪只有行业：按涨幅排时没有资金，按资金排时用新浪的板块资金流
-    （那是全部成交的净流入，不分主力；成交额用流入 + 流出近似）。"""
+    （那是全部成交的净流入，不分主力；成交额用流入 + 流出近似）。
+    行业只有 90 个左右：一次拉全表（BOARD_TTL 秒内复用），领涨从头取、领跌从尾取，不用各拉一次。
+    概念有好几百个，一页装不下，还是按方向各拉。"""
+    if concept:
+        return _fetch_boards(proxy, limit, desc, concept, by)
+    key = "boards_" + by
+    hit = _cache.get(key)
+    if not hit or time.time() - hit[0] > BOARD_TTL:
+        full, src = _fetch_boards(proxy, MARKET_PAGE, True, False, by)
+        hit = _cache[key] = (time.time(), full, src)
+    _, full, src = hit
+    if len(full) >= MARKET_PAGE and not desc:          # 满一页说明可能没拉全，尾巴不可信：反向单独拉
+        return _fetch_boards(proxy, limit, desc, concept, by)
+    return (full if desc else full[::-1])[:limit], src
+
+
+def _fetch_boards(proxy, limit, desc, concept, by):
     q = urllib.parse.urlencode({"pn": 1, "pz": limit, "po": 1 if desc else 0, "np": 1, "fltt": 2,
                                 "invt": 2, "fid": "f62" if by == "inflow" else "f3",
                                 "fs": "m:90+t:%d" % (3 if concept else 2),
@@ -266,6 +285,7 @@ def _sina_boards(proxy):
 # ---------------------------------------------------------------------- 全市场
 MARKET_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"     # 沪深京全部 A 股
 MARKET_PAGE = 100                                                  # 东财 clist 每页最多 100 条
+MARKET_TTL = 330                                                   # 全市场快照留多久（秒），见 fetch_market_rows
 # 涨跌区间（不含涨跌停的股票）：跌 7% 以下、-7~-5、-5~-3、-3~0、平、0~3、3~5、5~7、涨 7% 以上
 BUCKETS = (("≤-7", "down"), ("-7~-5", "down"), ("-5~-3", "down"), ("-3~0", "down"),
            ("0", "flat"), ("0~3", "up"), ("3~5", "up"), ("5~7", "up"), (">7", "up"))
@@ -297,10 +317,11 @@ SINA_CNT = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.ph
 
 def fetch_market_rows(proxy):
     """全市场快照 [(六位代码, 名称, 今日涨跌幅, 60 日涨跌幅, 现价)]，东财 -> 新浪（新浪没有 60 日涨幅）。
-    180 秒内用缓存：涨跌统计和严重异动预警共用这一份，不用各拉一遍全市场。
+    MARKET_TTL 秒内用缓存：涨跌统计（默认 300 秒一次）和严重异动预警（300 秒）共用这一份，
+    东财一页最多 100 条，全市场要翻 50 多页，各拉一遍太费。
     """
     hit = _cache.get("market_rows")
-    if hit and time.time() - hit[0] < 180:
+    if hit and time.time() - hit[0] < MARKET_TTL:
         return hit[1]
     try:
         rows = _em_market_rows(proxy)
@@ -501,7 +522,8 @@ def fetch_stock_quotes(proxy, codes):
             ratio = r.get("f10")
             out[code] = {"name": r.get("f14") or code, "price": r.get("f2"), "pct": r.get("f3"),
                          "amount": r.get("f6"), "high": r.get("f15"), "low": r.get("f16"),
-                         "ratio": ratio if isinstance(ratio, (int, float)) else None}
+                         "ratio": ratio if isinstance(ratio, (int, float)) else None,
+                         "at": r.get("f124") if isinstance(r.get("f124"), (int, float)) else None}
     except net.ERRORS:
         pass
     miss = [c for c in want.values() if c not in out or not isinstance(out[c].get("price"), (int, float))]
@@ -510,7 +532,7 @@ def fetch_stock_quotes(proxy, codes):
     try:                                            # 东财断了、或者有几只没给（港股有时不给）：腾讯补
         for code, d in qq_quotes(proxy, ["r_" + c if c.startswith("hk") else c for c in miss]).items():
             out[code] = {"name": d["name"], "price": d["price"], "pct": d["pct"], "amount": d["amount"],
-                         "high": d.get("high"), "low": d.get("low"), "ratio": d.get("ratio")}
+                         "high": d.get("high"), "low": d.get("low"), "ratio": d.get("ratio"), "at": d.get("at")}
     except net.ERRORS:
         pass
     return out
@@ -807,6 +829,19 @@ def _abnormal_count(series, th, days=10):
     return [t for t in trig if t in recent], win[-2:]
 
 
+def _hist_daily(proxy, code, n):
+    """今天之前的日 K（不含今天），一天只拉一次：严重异动每 5 分钟要把上百只候选算一遍，前几天的 K 线又不会变，
+    今天那根由调用方用实时价补（_with_today）。"""
+    today = time.strftime("%Y%m%d")
+    box = _cache.get("hist_daily")
+    if not box or box["day"] != today:
+        box = _cache["hist_daily"] = {"day": today, "bars": {}}
+    key = (code, n)
+    if key not in box["bars"]:
+        box["bars"][key] = [b for b in _daily_bars(proxy, code, n=n) if b[0] < today]
+    return box["bars"][key]
+
+
 def _with_today(bars, price):
     """日 K 里没有今天（同花顺这类）就用实时价补一根，让累计偏离算上今天的涨跌。"""
     today = time.strftime("%Y%m%d")
@@ -924,7 +959,7 @@ def fetch_market_extremes(proxy, margin=None, prefilter=60.0, cap=150):
     bench = {}
     for b in ("sh000001", "sz399001", "sz399006", "sh000688"):
         try:
-            bench[b] = _with_today(_daily_bars(proxy, b, n=45), bench_q.get(b))
+            bench[b] = _with_today(_hist_daily(proxy, b, 45), bench_q.get(b))
         except net.ERRORS:
             pass
 
@@ -935,7 +970,7 @@ def fetch_market_extremes(proxy, margin=None, prefilter=60.0, cap=150):
         if b not in bench:
             return None
         try:
-            bars = _daily_bars(proxy, code, n=45)
+            bars = _hist_daily(proxy, code, 45)
         except net.ERRORS:
             return None
         bars = _with_today(bars, _today_price(bars, px, pct))
@@ -1324,37 +1359,59 @@ def etf_list(cfg):
     return out
 
 
-def fetch_etf(proxy, code, name):
+_etf_snaps = []                    # [(时间戳, {代码: 当天累计成交额})]，最近 15 分钟的 ETF 报价，算 5 分钟成交额用
+
+
+def _session_hhmm(t):
+    """时间戳 -> HHMM，午休算 11:30、收盘后算 15:00（和分时对齐）。"""
+    hhmm = time.strftime("%H%M", time.localtime(t))
+    hhmm = min(max(hhmm, "0930"), "1500")
+    return "1130" if "1130" < hhmm < "1300" else hhmm
+
+
+def fetch_etf(code, name, quote, past, snaps):
     """一只 ETF 现在的价格、涨跌、成交额，以及和前几天同一时刻比：
         ratio  到现在的累计成交额 / 前几天到同一分钟的平均
         burst  最近 5 分钟成交额 / 前几天同一时段 5 分钟的平均；burst_amt 是最近 5 分钟成交了多少
-    """
-    pre, now, _ = today_minutes(proxy, code)
+    quote 是这一轮的批量报价；最近 5 分钟的成交额 = 现在的累计成交额 - 5 分钟前那次报价的累计（刚启动的前 5 分钟没有）。
+    past 是前几天的分时（history_days，一天拉一次）。"""
     out = {"code": code, "name": name}
-    if not now:
+    at = (quote or {}).get("at")
+    if not quote or not at or time.strftime("%Y%m%d", time.localtime(at)) != time.strftime("%Y%m%d"):
         return out                                                 # 今天没开盘
-    hhmm, price = now[-1][0], now[-1][1]
-    amount = _cum(now, hhmm)
-    out.update(price=price, amount=amount, ratio=None, burst=None, burst_amt=_last5(now, hhmm),
-               pct=round((price / pre - 1) * 100, 2) if pre else None)
-    try:
-        past = [m for _, m in history_days(proxy, code)]
-    except net.ERRORS:
-        past = []
+    hhmm, amount = _session_hhmm(at), quote.get("amount") or 0.0
+    out.update(price=quote.get("price"), pct=quote.get("pct"), amount=amount, ratio=None, burst=None,
+               burst_amt=None)
+    old = [(t, a[code]) for t, a in snaps if a.get(code) is not None
+           and _tmin(hhmm) - _tmin(_session_hhmm(t)) >= 4]
+    if old:                                          # 离现在最近、又隔了至少 4 个交易分钟的那次，折成 5 分钟
+        t, amt = old[-1]
+        out["burst_amt"] = max(amount - amt, 0.0) * 5 / (_tmin(hhmm) - _tmin(_session_hhmm(t)))
     same = [x for x in (_cum(m, hhmm) for m in past) if x]
     if same:
         out["ratio"] = amount / (sum(same) / len(same))
     base = [x for x in (_last5(m, hhmm) for m in past) if x]
-    if base:
+    if base and out["burst_amt"] is not None:
         out["burst"] = out["burst_amt"] / (sum(base) / len(base))
     return out
 
 
 def fetch_etfs(proxy, etfs):
+    """国家队 ETF：一次批量报价（东财 -> 腾讯），前几天的分时一天一拉（缓存在 history_days 里）。
+    以前每只每轮拉一次分时，19 只每 2 分钟 19 个请求；现在每轮 1 个。"""
+    quotes = fetch_stock_quotes(proxy, list(etfs))
+    at = max([q.get("at") or 0 for q in quotes.values()] or [time.time()])
+    _etf_snaps.append((at, {c: q.get("amount") for c, q in quotes.items()}))
+    del _etf_snaps[:-10]                                           # 盯盘 2 分钟一轮，10 次够 15 分钟以上
+
     def one(item):
         code, name = item
         try:
-            return fetch_etf(proxy, code, name)
+            past = [m for _, m in history_days(proxy, code)]
+        except net.ERRORS:
+            past = []
+        try:
+            return fetch_etf(code, name, quotes.get(code), past, _etf_snaps[:-1])
         except net.ERRORS:
             return {"code": code, "name": name, "error": True}
     return pmap(one, list(etfs.items()))

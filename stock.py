@@ -56,7 +56,8 @@ desktop-pet 的 config.json 里：
     watch_sector_min_amount 5000000000 板块全天成交额不到这么多（元，默认 50 亿）的不报、盘面也不列，
                                    免得全是细分小行业（新浪数据没有成交额时不筛）
     watch_max_alerts     2         板块每轮最多报几个
-    watch_market_seconds 240       全市场涨跌统计（家数、区间分布、涨停跌停）多久刷新一次，只在盘面看、不提醒
+    watch_market_seconds 300       全市场涨跌统计（家数、区间分布、涨停跌停）多久刷新一次，只在盘面看、不提醒
+                                   （和严重异动预警共用一份全市场快照，快照留 330 秒，见 _market.MARKET_TTL）
     盘面布局在窗口里点「布局」调（↑↓ 挪、⇄ 换栏、× 隐藏），存在 data/stock_board_layout.json
 
     自选股监控（盯盘时看自选列表，数据取自 DSA .env 的 STOCK_LIST；港股不统计）：
@@ -290,25 +291,24 @@ def menu_items(pet):
 
 
 CHAT_GUIDE = (
-    "- 股票：用户买卖之前会来问你。照下面的数据给具体建议（能不能买、什么价位、怎么设止损），说清依据和风险；"
-    "数据里没有的别编，分析太旧（3 天以上）或没分析过就提醒他、问他要不要现在跑一次。都是参考，不是投资建议。\n"
+    "- 股票：用户买卖之前会来问你。下面只是自选的简表；要给建议（能不能买、什么价位、怎么设止损）先用「行情」工具"
+    "查这只的详细数据（价位、空仓 / 持仓建议），说清依据和风险；数据里没有的别编，分析太旧（3 天以上）或没分析过"
+    "就提醒他、问他要不要现在跑一次。都是参考，不是投资建议。\n"
     "  怎么看：DSA = 大模型按技术面、消息面写的个股分析；因子分 = 在 A500 里按 8 个量价因子排的 1~10 档，"
     "1 档是避雷（近期过热，回测之后两周平均跑输同类约 1%，十年每年都成立，买前要劝他等等），"
     "2~10 档之间差别不大，高分不代表会涨。")
 
 
 def _chat_stock_line(code, view, fac, quote):
+    """自选简表的一行（每轮聊天都带，越短越省 token；细节她用「行情」工具查）：
+    瑞芯微(603893) 今天 -0.02%｜DSA 12-11 观望 | 评分 42 | 震荡：弱势空头跌破MA20…｜因子 1 档（避雷）"""
     name = (view or {}).get("name") or (quote or {}).get("name") or code
     parts = ["%s(%s)" % (name, code)]
     if quote and quote.get("pct") is not None:
-        parts[0] += " 今天 %+.2f%% 现价 %s" % (quote["pct"], quote.get("price"))
-    if view:
-        parts.append("DSA %s：%s；%s；空仓：%s；持仓：%s" % (
-            view["day"][5:], view["verdict"], view["decision"][:60], view["empty"][:90], view["hold"][:90]))
-    else:
-        parts.append("最近 10 天没有 DSA 分析")
+        parts[0] += " 今天 %+.2f%%" % quote["pct"]
+    parts.append("DSA %s %s：%s" % (view["day"][5:], view["verdict"], view["decision"][:30]) if view else "没有 DSA 分析")
     if fac:
-        parts.append(fac)
+        parts.append("因子 %d 档%s" % (fac["d"], "（避雷）" if fac["p"] < factor.AVOID else ""))
     return "  - " + "｜".join(parts)
 
 
@@ -323,13 +323,14 @@ def chat_context(pet):
     mine = [code.lower() for code in dsa.watchlist(c)]
     recent = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
     others = [k for k, v in views.items() if k not in mine and v["day"] >= recent]
+    scores = factor.latest().get("scores") or {}
     lines = [CHAT_GUIDE, "  自选："]
     for code in mine + others:
         if others and code == others[0]:
             lines.append("  最近问过的（不在自选里）：")
         q = (w.stocks.get(market.quote_code(code) or "") if w else None) or {}
         a = market.a_share(code)
-        lines.append(_chat_stock_line(code, views.get(code), factor.describe(a[2:]) if a else "", q))
+        lines.append(_chat_stock_line(code, views.get(code), scores.get(a[2:]) if a else None, q))
     return "\n".join(lines)
 
 

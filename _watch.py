@@ -123,7 +123,7 @@ class Watcher(Poller):
         etfs = market.etf_list(cfg)
         if etfs:                                                   # 配成空的就是不盯 ETF
             res["etfs"] = market.fetch_etfs(proxy, etfs)
-        if time.time() - self.market_at >= float(cfg.get("watch_market_seconds", 240)):
+        if time.time() - self.market_at >= float(cfg.get("watch_market_seconds", 300)):
             try:
                 res["market"] = market.fetch_market_stats(proxy)
             except net.ERRORS:

@@ -462,15 +462,20 @@ def _cell(section, pattern):
     return re.sub(r"\s+", " ", m.group(1)).strip().replace("**", "") if m else ""
 
 
+_views_cache = {}
+
+
 def stock_views(days=10):
     """最近 days 天 DSA 报告里每只票最新的那次分析（聊天时给她看）。
     -> {代码小写（603893 / hk01171）: {"day", "name", "verdict"（观望 | 评分 64 | 看多）, "decision"（一句话决策）,
-    "empty"（空仓者建议）, "hold"（持仓者建议）}}"""
-    out = {}
+    "empty"（空仓者建议）, "hold"（持仓者建议）}}
+    报告文件只增不改：文件列表没变就用上次解析的结果（聊天每一轮、行情窗口都会调）。"""
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    for name in report_files():
-        if name[:10] < cutoff:
-            break
+    files = [n for n in report_files() if n[:10] >= cutoff]
+    if _views_cache.get("key") == (cutoff, files):
+        return _views_cache["data"]
+    out = {}
+    for name in files:
         try:
             with open(report_path(name), encoding="utf-8") as fh:
                 text = fh.read()
@@ -488,6 +493,7 @@ def stock_views(days=10):
                          "decision": _cell(sec, r"一句话决策\**[:：]\s*([^\n]+)"),
                          "empty": _cell(sec, r"空仓者\**\s*\|\s*([^|\n]+)"),
                          "hold": _cell(sec, r"持仓者\**\s*\|\s*([^|\n]+)")}
+    _views_cache.update(key=(cutoff, files), data=out)
     return out
 
 

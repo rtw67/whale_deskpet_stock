@@ -22,6 +22,7 @@
 
 import bisect
 import math
+import os
 import time
 
 import _market as market
@@ -171,9 +172,19 @@ def run(proxy, scope, watch_codes, log=None):
     return res
 
 
+_latest = {"mtime": None, "data": {}}
+
+
 def latest():
-    """最近一次打分（盘面看自选的因子分）。"""
-    return load_json(data_path(FILE), {}) or {}
+    """最近一次打分（盘面看自选的因子分）。文件 200KB 上下，盘面每次重画都要用：文件没变就用内存里的。"""
+    path = data_path(FILE)
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if mtime != _latest["mtime"]:
+        _latest.update(mtime=mtime, data=load_json(path, {}) or {})
+    return _latest["data"]
 
 
 def describe(code6, f=None):
