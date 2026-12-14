@@ -529,6 +529,22 @@ def _chat_toggle(pet, text, add):
     return "%s %s(%s)" % ("加进自选：" if add else "移出自选：", name, code)
 
 
+def _chat_pool(pet):
+    """主线程：稳健池现在拿着什么、上次调仓换了哪些。"""
+    st = factor.pool_state()
+    if not st.get("holdings"):
+        return "稳健池还没建（每个交易日 14:40 打分时建，或者菜单「选股 → 关注」手动跑一次）"
+    nm = st.get("names") or {}
+    left = factor.POOL_EVERY - int(st.get("runs", 0))
+    return ("稳健池（Qlib TopkDropout，防守综合打分：低波动 + 低贝塔 + 8 因子）持有 %d 只，%s 调的仓，"
+            "再过约 %d 个交易日调下一次（每次最多换 %d 只）\n本次买入：%s\n本次卖出：%s\n持仓：%s\n"
+            "回测：2017~2021 年化 +5.0%%、2022~2026 +4.7%%，最大回撤约 -18%%~-25%%，夏普约 0.23；偏防守，大盘跌的年份也亏" % (
+                len(st["holdings"]), st.get("day", ""), max(left, 0), factor.POOL_DROP,
+                "、".join(nm.get(c, c) for c in st.get("added") or []) or "无",
+                "、".join(nm.get(c, c) for c in st.get("dropped") or []) or "无",
+                "、".join("%s(%s)" % (nm.get(c, c), c) for c in st["holdings"])))
+
+
 def chat_help(pet):
     if not pet.ext_cfg(NAME).get("enabled"):
         return None
@@ -542,6 +558,9 @@ def chat_help(pet):
         "（偏离是个股自己的）、到了关键位（昨天高低点、20 日高低点、20 日线）或分时 MACD 背离、高抛在 5 日线上方 / 低吸在下方、"
         "当天不是单边行情；"
         "回测约 71% 成功、一只票一个多月一次；提示后回到均价提示接回，没回来 14:50 提示尾盘做回来）。\n"
+        "- 稳健池：A500 里按「防守综合」（低波动 + 低贝塔 + 8 因子）打分，照 Qlib 的 TopkDropout 拿 50 只，"
+        "每 20 个交易日调一次、最多换 5 只。回测 2017~2021 年化 +5.0%、2022~2026 +4.7%，回撤约 -18%~-25%，"
+        "夏普约 0.23，比大盘股等权稳得多，但不是高夏普、大盘跌的年份也亏。不主动推送，问的时候用「稳健池」工具看。\n"
         "- 因子分：每个交易日 14:40 给自选在 A500 里按 8 个量价因子排 1~10 档；1 档 = 避雷（近期过热，"
         "回测之后两周平均跑输约 1%，十年每年都成立），其他档位差别不大。研究结论：经典技术形态（突破、金叉、放量）"
         "回测跑不赢平均，择时（均线、量能、RSRS 等）不稳定，所以不出全市场买入提示。\n"
@@ -566,6 +585,8 @@ def chat_actions(pet):
          "desc": "最近快讯里搜关键词（写「最新」看最近的）"},
         {"tag": "加自选", "run": lambda t: _chat_toggle(pet, t, True), "desc": "把一只股票加进自选"},
         {"tag": "删自选", "run": lambda t: _chat_toggle(pet, t, False), "desc": "把一只股票移出自选（先问用户）"},
+        {"tag": "稳健池", "run": lambda t: _chat_pool(pet),
+         "desc": "看稳健池（50 只防守型股票，每月最多换 5 只）现在的持仓和最近一次调仓（参数随便写）"},
         {"tag": "股票分析", "run": lambda t: _chat_analyze(pet, t),
          "desc": "让 DSA 分析一只股票（一次一只）：要几分钟、花模型调用，先问用户；报告出来后自选数据里就有了"},
     ]

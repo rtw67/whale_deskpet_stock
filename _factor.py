@@ -35,6 +35,13 @@ FACTORS = (("ivol20", -1, "波动大"), ("pvcorr20", -1, "量价同步"), ("max2
 BARS = 90                     # 每只拉多少根日 K（ivol 要 60 日 beta + 20 日残差）
 AVOID = 0.1                   # 最差的 10% 算避雷
 FILE = "stock_factor.json"    # 最近一次打分（盘面显示自选的因子分、聊天时查）
+# 稳健池：Qlib 的 TopkDropoutStrategy（microsoft/qlib 回测示例的默认策略）。持有 POOL_TOPK 只，
+# 每 POOL_EVERY 个交易日调一次：卖掉持仓里打分最差的 POOL_DROP 只，再按分数从高往低补满。
+# 打分 =「防守综合」：低 60 日波动 + 低 60 日贝塔 + 8 因子综合分，三者在池子里的百分位相加。
+# 回测（大盘 800，月度调仓，扣成本）：2017~2021 年化 +5.0%、夏普 0.23、最大回撤 -25%；
+# 2022~2026 年化 +4.7%、夏普 0.23、回撤 -18%（同期大盘股等权 -6.8%、回撤 -50%）。偏防守，大盘跌的年份也会亏。
+POOL_FILE = "stock_pool.json"
+POOL_TOPK, POOL_DROP, POOL_EVERY = 50, 5, 20
 
 
 # ---------------------------------------------------------------------- 计算
@@ -83,7 +90,9 @@ def raw(bars, mkt):
             "intraday20": _mean([c[i] / o[i] - 1 for i in last20]), "mom20": c[-1] / c[-21] - 1,
             "amt5_60": _mean([v[i] * c[i] for i in range(len(c) - 5, len(c))]) / amt60,
             "ushadow20": _mean([(h[i] - max(o[i], c[i])) / c[i] for i in last20]),
-            "overnight20": _mean([o[i] / c[i - 1] - 1 for i in last20])}
+            "overnight20": _mean([o[i] / c[i - 1] - 1 for i in last20]),
+            # 下面两个不进综合分，给稳健池的「防守」打分用
+            "vol60": _std(r[-60:]), "beta60": beta}
 
 
 def _pct(sorted_vals, x):
@@ -169,7 +178,53 @@ def run(proxy, scope, watch_codes, log=None):
     save_json(data_path(FILE), res)
     if log:
         log("因子打分：%d 只（缺 %d），%.0f 秒" % (len(pool), res["missing"], time.time() - t0))
+    try:
+        update_pool(defense(pool, sc), {c: rows[c][1] for c in pool if c in rows}, res["names"], log)
+    except (OSError, ValueError, KeyError) as exc:
+        if log:
+            log("稳健池没更新：%s" % exc)
     return res
+
+
+# ---------------------------------------------------------------------- 稳健池（Qlib TopkDropout）
+def defense(pool, sc):
+    """防守综合分：低 vol60 + 低 beta60 + 8 因子综合分位，各自在池子里的百分位相加（0~3，越大越好）。"""
+    vs = sorted(f["vol60"] for f in pool.values())
+    bs = sorted(f["beta60"] for f in pool.values())
+    return {c: (1 - _pct(vs, f["vol60"])) + (1 - _pct(bs, f["beta60"])) + sc[c]["p"] for c, f in pool.items()}
+
+
+def _limit_up(code6, pct):
+    return pct is not None and pct >= (19.5 if code6.startswith(("300", "301", "302", "688", "689")) else 9.5)
+
+
+def update_pool(score_of, pct_of, names, log=None):
+    """每次打分后调：离上次调仓满 POOL_EVERY 次（交易日）或者还没建池，就按 TopkDropout 调一次。
+    卖：持仓里打分最差的 POOL_DROP 只（掉出选股范围的算最差）；买：没持有的按分数从高往低补满 POOL_TOPK，
+    今天涨停的不买（实际明天开盘多半买不到）。存在 data/stock_pool.json。"""
+    st = load_json(data_path(POOL_FILE), {}) or {}
+    held = st.get("holdings") or []
+    runs = int(st.get("runs", 0)) + 1
+    if held and runs < POOL_EVERY:
+        st["runs"] = runs
+        save_json(data_path(POOL_FILE), st)
+        return st
+    rank = sorted(score_of, key=lambda c: -score_of[c])
+    sell = sorted(held, key=lambda c: score_of.get(c, -1))[:POOL_DROP] if held else []
+    keep = [c for c in held if c not in sell]
+    buy = [c for c in rank if c not in keep and c not in sell and not _limit_up(c, pct_of.get(c))]
+    buy = buy[:max(POOL_TOPK - len(keep), 0)]
+    st = {"day": time.strftime("%Y%m%d"), "runs": 0, "holdings": keep + buy, "added": buy, "dropped": sell,
+          "names": {c: names.get(c, c) for c in keep + buy + sell},
+          "score": {c: round(score_of.get(c, 0), 3) for c in keep + buy}}
+    save_json(data_path(POOL_FILE), st)
+    if log:
+        log("稳健池调仓：卖 %d 只、买 %d 只（持有 %d 只）" % (len(sell), len(buy), len(st["holdings"])))
+    return st
+
+
+def pool_state():
+    return load_json(data_path(POOL_FILE), {}) or {}
 
 
 _latest = {"mtime": None, "data": {}}
